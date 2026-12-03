@@ -1,4 +1,4 @@
 ---
 repository: https://github.com/actions/runner-images.git
 ref: refs/heads/main
-revision: c68f528d24b974ac5f3a3f9ddfc66126928482a8
+revision: '019926a6599fc2a2d86d8a85b0ab85e507b1923f'
