@@ -243,3 +243,20 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
       - name: Reproduce the signal denial and try each fix
         run: test/reproductions/issue-116-apparmor-stacking.sh
+
+  unprivileged-userns:
+    name: unprivileged user namespaces on ${{ matrix.image }}
+    runs-on: runs-on=${{ github.run_id }}/env=bootstrap/runner=2cpu-linux-${{ matrix.arch }}/image=${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: ubuntu26-full-x64, arch: x64 }
+          - { image: ubuntu26-full-arm64, arch: arm64 }
+          - { image: ubuntu24-full-x64, arch: x64 }
+    steps:
+      - name: Create a user namespace as the runner user (bwrap, Codex's sandbox)
+        run: |
+          echo "kernel.apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>&1)"
+          unshare -U true
+          if command -v bwrap >/dev/null; then bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net true; fi

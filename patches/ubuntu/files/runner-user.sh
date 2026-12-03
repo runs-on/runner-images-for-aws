@@ -83,16 +83,22 @@ systemctl disable ufw.service snapd.service snap.lxd.activate.service snapd.appa
 # changing profile (kernel.apparmor_restrict_unprivileged_unconfined=1), and
 # from kernel 7.0.0-1016 that stacks every container's profile as
 # docker-default//&unconfined, which denies signals between a container's own
-# processes (issue 116). Runners hand out passwordless sudo, so the restriction
-# protects nothing here: turn it off, as Ubuntu 22 and 24 have it. The leading
-# "-" keeps systemd-sysctl quiet on kernels without the knob.
+# processes (issue 116). The bwrap and unprivileged_userns profiles are not
+# loaded either, so kernel.apparmor_restrict_unprivileged_userns=1 (Ubuntu 24
+# and 26) denies every unprivileged user namespace: bwrap, and with it Codex's
+# sandbox, and `unshare -U` fail with "Permission denied". Runners hand out
+# passwordless sudo, so neither restriction protects anything here: turn both
+# off, as Ubuntu 22 has them. The leading "-" keeps systemd-sysctl quiet on
+# kernels without the knob.
 cat > /etc/sysctl.d/20-apparmor.conf <<'EOF'
-# Ubuntu 26 sets this to 1 in /usr/lib/sysctl.d/10-apparmor.conf. These images
-# do not start apparmor.service, so no runc profile is loaded, and the kernel
-# would then stack every container's profile as docker-default//&unconfined,
-# which denies signals between a container's own processes.
+# Ubuntu sets these to 1 in /usr/lib/sysctl.d/10-apparmor.conf (Ubuntu 24 the
+# userns one only). These images do not start apparmor.service, so no profile
+# is loaded: the kernel would stack every container's profile as
+# docker-default//&unconfined, which denies signals between a container's own
+# processes, and deny user namespaces to every unprivileged sandbox (bwrap).
 # https://github.com/runs-on/runner-images-for-aws/issues/116
 -kernel.apparmor_restrict_unprivileged_unconfined = 0
+-kernel.apparmor_restrict_unprivileged_userns = 0
 EOF
 # Disable firmware update services, not needed for one-shot runners
 systemctl disable fwupd.service fwupd-refresh.service || true
