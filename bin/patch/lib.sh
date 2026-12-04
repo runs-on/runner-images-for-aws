@@ -205,6 +205,26 @@ patch_ubuntu() {
 
   gnu_sed -i 's/apt-get install --no-install-recommends/\/usr\/bin\/apt-get -qq install --no-install-recommends/g' $build_dir/install-php.sh
 
+  # Kotlin 2.5.0 ships a second compiler zip that upstream's asset filter also
+  # matches, and it needs JDK 17 while Ubuntu 22 defaults to Java 11. This is
+  # https://github.com/actions/runner-images/pull/15451: once the upstream lock
+  # includes it, the toolset has a kotlin version and the rewrite is a no-op.
+  if [ -z "$(yq -r '.kotlin.version // ""' "$TOOLSET_PATH")" ]; then
+    local kotlin_version=latest
+    [ "$DIST" = "ubuntu22" ] && kotlin_version=2.4.21
+    yq -oj -i ".kotlin.version = \"$kotlin_version\"" "$TOOLSET_PATH"
+  fi
+  local kotlin_download
+  kotlin_download=$(cat <<'EOF'
+download_url=$(resolve_github_release_asset_url "JetBrains/kotlin" "test(\"/kotlin-compiler-[0-9][0-9.]*zip$\")" "$(get_toolset_value '.kotlin.version')")
+EOF
+)
+  KOTLIN_DOWNLOAD="$kotlin_download" perl -pi -e 's{^download_url=\$\(resolve_github_release_asset_url "JetBrains/kotlin" .*}{$ENV{KOTLIN_DOWNLOAD}}' "$build_dir/install-kotlin.sh"
+  if ! grep -qxF "$kotlin_download" "$build_dir/install-kotlin.sh"; then
+    echo "install-kotlin.sh changed upstream: review the Kotlin patch" >&2
+    exit 1
+  fi
+
   gnu_sed -i 's|mkdir $AGENT_TOOLSDIRECTORY|mkdir -p $AGENT_TOOLSDIRECTORY|' $build_dir/configure-environment.sh
   # Ubuntu 22's kernel aborts EBS filesystems with discard and data=writeback.
   # Keep its default mount settings instead of upstream's new ext4 tuning.

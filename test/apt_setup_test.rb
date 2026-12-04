@@ -22,6 +22,9 @@ class AptSetupTest < Minitest::Test
         %w[install-aws-tools install-php install-java-tools].each do |name|
           File.write("#{build}/#{name}.sh", "")
         end
+        File.write("#{build}/install-kotlin.sh", <<~'KOTLIN')
+          download_url=$(resolve_github_release_asset_url "JetBrains/kotlin" "contains(\"kotlin-compiler\") and endswith(\".zip\")" "latest")
+        KOTLIN
         File.write("#{build}/install-google-chrome.sh", <<~'CHROME')
           CHROME_DEB_URL="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
           CHROME_PLATFORM="linux64"
@@ -36,6 +39,8 @@ class AptSetupTest < Minitest::Test
         SH
         assert status.success?, output
         assert_equal File.read("#{ROOT}/patches/ubuntu/tests/Apt.Tests.ps1"), File.read("#{tests}/Apt.Tests.ps1")
+        # Kotlin 2.5.0 added a GraalVM native-image zip beside the compiler zip.
+        assert_includes File.read("#{build}/install-kotlin.sh"), 'test(\"/kotlin-compiler-[0-9][0-9.]*zip$\")'
         chrome = File.read("#{build}/install-google-chrome.sh")
         browsers_tests = File.read("#{tests}/Browsers.Tests.ps1")
         if arch == "arm64"

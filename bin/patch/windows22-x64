@@ -91,6 +91,17 @@ yq -oj -i 'eval(.dotnet | .versions |= [.[-1]])' $TOOLSET_PATH
 # only keep the default java version (use action to install additional, adds 5s)
 yq -oj -i 'eval(.java | .versions |= [(parent | .default)])' $TOOLSET_PATH
 
+# Kotlin 2.5.0 ships a GraalVM native-image zip that upstream's asset filter
+# also matches. This is https://github.com/actions/runner-images/pull/15459,
+# and becomes a no-op once the upstream lock includes it.
+gnu_sed -i 's|-Asset "kotlin-compiler-\*\.zip"|-Asset "kotlin-compiler-[0-9]*.zip"|' "$build_dir/Install-Kotlin.ps1"
+if ! grep -qF -- '-Asset "kotlin-compiler-[0-9]*.zip"' "$build_dir/Install-Kotlin.ps1"; then
+  echo "Install-Kotlin.ps1 changed upstream: review the Kotlin patch" >&2
+  exit 1
+fi
+# Kotlin 2.5.0 and later need JDK 17, and this image's default Java is 8.
+yq -oj -i 'with(.kotlin | select(.version == "latest"); .version = "2.4.21")' $TOOLSET_PATH
+
 # only keep the default android ndk version
 yq -oj -i 'eval(.android.ndk | .versions |= [(parent | .default)])' $TOOLSET_PATH
 
