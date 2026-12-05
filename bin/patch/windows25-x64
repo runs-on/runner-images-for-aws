@@ -82,6 +82,16 @@ gnu_sed -i 's|Install-Module -Name|Install-Module -AllowClobber -Name|' $build_d
 gnu_sed -i '/Remove-Item -Path "\$sdkManifestPath\\\$($_.BaseName)" -Recurse -Force | Out-Null/c\
             if (Test-Path -Path "$sdkManifestPath\\$($_.BaseName)") { Remove-Item -Path "$sdkManifestPath\\$($_.BaseName)" -Recurse -Force | Out-Null }' $build_dir/Install-DotnetSDK.ps1
 
+# Install only the SDK bands Microsoft still patches: the ones each version's
+# latest release ships. Upstream installs the newest SDK of every band ever
+# released (10.0.1xx, 2xx and 3xx), which filled the 100 GB disk, and retired
+# bands bring runtimes that stay vulnerable. Same as the Ubuntu images.
+perl -pi -e 's/foreach \(\$release in \$releases\) \{/foreach (\$release in \@(\$releases)[0]) {/' "$build_dir/Install-DotnetSDK.ps1"
+if ! grep -qF 'foreach ($release in @($releases)[0]) {' "$build_dir/Install-DotnetSDK.ps1"; then
+  echo "Install-DotnetSDK.ps1 changed upstream: review the .NET SDK band patch" >&2
+  exit 1
+fi
+
 # preserve temp directories during cleanup; removing them breaks later packer/powershell temp scripts
 gnu_sed -i 's|"$env:SystemRoot\\Temp",|# RunsOn preserved: "$env:SystemRoot\\Temp",|' $build_dir/Invoke-Cleanup.ps1
 gnu_sed -i 's|"$env:TEMP",|# RunsOn preserved: "$env:TEMP",|' $build_dir/Invoke-Cleanup.ps1
@@ -116,7 +126,8 @@ yq -oj -i 'eval(.toolcache[] | select(.name == "PyPy") | .versions |= [.[-1]])' 
 yq -oj -i 'eval(.toolcache[] | select(.name == "go") | .versions |= [.[-1]])' $TOOLSET_PATH
 yq -oj -i 'eval(.toolcache[] | select(.name == "go") | .default |= (parent | .versions[-1]))' $TOOLSET_PATH
 
-# dotnet: keep upstream's SDKs (8.0 to 11.0 today), like windows-latest
+# dotnet: keep upstream's versions (8.0 to 11.0 today), like windows-latest,
+# but only their supported SDK bands (see Install-DotnetSDK.ps1 above)
 
 # keep AzureSignTool available for Windows signing workflows (issue #19)
 yq -oj -i 'eval(.dotnet.tools += [{"name":"AzureSignTool","test":"AzureSignTool --version","getversion":"AzureSignTool --version"}] | .dotnet.tools |= unique_by(.name))' $TOOLSET_PATH
