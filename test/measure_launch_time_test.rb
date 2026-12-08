@@ -492,6 +492,7 @@ class MeasureLaunchTimeTest < Minitest::Test
     refute_nil volume_tags
     assert_includes volume_tags.fetch(:tags), { key: "Name", value: "measure-launch-time" }
     assert_includes volume_tags.fetch(:tags), { key: "application", value: "RunsOn" }
+    assert_equal({ http_tokens: "required", http_put_response_hop_limit: 2 }, request.fetch(:params).fetch(:metadata_options))
   end
 
   def test_profile_boot_remote_script_is_valid_shell_and_includes_boot_timing_diagnostics

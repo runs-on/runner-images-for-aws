@@ -32,6 +32,23 @@ class UbuntuTemplateTest < Minitest::Test
   README = File.expand_path("../README.md", __dir__)
   REPRODUCTIONS_WORKFLOW = File.expand_path("../.github/workflows/reproductions.yml", __dir__)
 
+  def test_builds_and_amis_require_imdsv2
+    # windows22 is deprecated and gets no new work.
+    templates = CONFIG.fetch("images").reject { |image| image["id"] == "windows22-full-x64" }.map do |image|
+      dist = image["id"].split("-").first.sub(/\d+$/, "")
+      File.expand_path("../patches/#{dist}/templates/#{image.fetch("template", image["id"])}.pkr.hcl", __dir__)
+    end.uniq
+
+    offenders = templates.reject do |template|
+      source = File.read(template)[/^source "amazon-[a-z]+" "build_ebs" \{.*?^\}/m]
+      source&.match?(/^\s*imds_support\s*=\s*"v2\.0"$/) &&
+        source.match?(/^\s*metadata_options \{\s*http_tokens\s*=\s*"required"\s*\}/m)
+    end
+
+    assert_operator templates.length, :>=, 9
+    assert_empty offenders.map { |template| File.basename(template) }
+  end
+
   def test_configure_image_data_gets_helper_scripts_env
     offenders = Dir[File.join(TEMPLATE_DIR, "*.pkr.hcl")].filter_map do |template|
       content = File.read(template)

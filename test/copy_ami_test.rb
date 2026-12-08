@@ -8,12 +8,12 @@ load File.expand_path("../bin/copy-ami", __dir__)
 FakeEbs = Struct.new(:snapshot_id)
 FakeBlockDeviceMapping = Struct.new(:ebs)
 FakeTag = Struct.new(:key, :value)
-FakeImage = Struct.new(:image_id, :name, :state, :public, :creation_date, :block_device_mappings, :tags)
+FakeImage = Struct.new(:image_id, :name, :state, :public, :creation_date, :block_device_mappings, :tags, :imds_support)
 FakeDescribeImagesResponse = Struct.new(:images)
 FakeCopyImageResponse = Struct.new(:image_id)
 
 class FakeEc2Client
-  attr_reader :copied_names, :published_images, :published_snapshots, :tagged_resources, :last_copy_params
+  attr_reader :copied_names, :published_images, :published_snapshots, :tagged_resources, :last_copy_params, :image_attribute_calls
 
   def initialize(images_by_name: {}, images_by_id: {}, wait_errors: {}, copy_image_id: nil, on_wait: nil)
     @images_by_name = images_by_name
@@ -25,6 +25,7 @@ class FakeEc2Client
     @published_images = []
     @published_snapshots = []
     @tagged_resources = []
+    @image_attribute_calls = []
   end
 
   def describe_images(owners: nil, filters: nil, image_ids: nil)
@@ -65,9 +66,17 @@ class FakeEc2Client
     @published_snapshots << snapshot_id
   end
 
-  def modify_image_attribute(image_id:, launch_permission:)
-    @published_images << image_id
-    @images_by_id[image_id].public = true if @images_by_id[image_id]
+  def modify_image_attribute(image_id:, launch_permission: nil, imds_support: nil)
+    image = @images_by_id[image_id]
+    if imds_support
+      @image_attribute_calls << [:imds_support, image_id, image&.public]
+      image.imds_support = imds_support.fetch(:value) if image
+    end
+    if launch_permission
+      @image_attribute_calls << [:launch_permission, image_id]
+      @published_images << image_id
+      image.public = true if image
+    end
   end
 end
 
@@ -132,6 +141,46 @@ class CopyAmiTest < Minitest::Test
     assert_equal true, result[:success]
   end
 
+  def test_copy_requires_imdsv2_like_its_source_before_it_is_public
+    copied = build_image(image_id: "ami-copied", name: "runs-on-v2.2-ubuntu24-full-x64-123", state: "pending", public: false)
+    client = FakeEc2Client.new(images_by_name: {}, images_by_id: { copied.image_id => copied }, copy_image_id: copied.image_id)
+
+    result = CopyAmi.process_region(
+      source_ami_id: "ami-source",
+      target_name: copied.name,
+      region: "eu-west-1",
+      wait_options: CopyAmi::DEFAULT_WAIT_OPTIONS,
+      imds_support: "v2.0",
+      ec2: client,
+      out: StringIO.new
+    )
+
+    assert_equal true, result[:success]
+    assert_equal "v2.0", copied.imds_support
+    assert_equal [[:imds_support, "ami-copied", false], [:launch_permission, "ami-copied"]], client.image_attribute_calls
+  end
+
+  def test_copy_that_kept_imdsv2_and_legacy_sources_are_left_alone
+    kept = build_image(image_id: "ami-kept", name: "runs-on-v2.2-ubuntu24-full-x64-123", state: "pending", public: false, imds_support: "v2.0")
+    legacy = build_image(image_id: "ami-legacy", name: "runs-on-v2.2-windows22-full-x64-123", state: "pending", public: false)
+
+    [[kept, "v2.0"], [legacy, nil]].each do |image, source_imds_support|
+      client = FakeEc2Client.new(images_by_name: {}, images_by_id: { image.image_id => image }, copy_image_id: image.image_id)
+      CopyAmi.process_region(
+        source_ami_id: "ami-source",
+        target_name: image.name,
+        region: "eu-west-1",
+        wait_options: CopyAmi::DEFAULT_WAIT_OPTIONS,
+        imds_support: source_imds_support,
+        ec2: client,
+        out: StringIO.new
+      )
+
+      assert_equal [[:launch_permission, image.image_id]], client.image_attribute_calls
+    end
+    assert_nil legacy.imds_support
+  end
+
   def test_release_provenance_links_build_and_tags_each_output
     source_image = build_image(
       image_id: "ami-source",
@@ -142,7 +191,8 @@ class CopyAmiTest < Minitest::Test
         FakeTag.new(BuildProvenance::TAG_DIGEST, "build-digest"),
         FakeTag.new(BuildProvenance::TAG_URI, "https://example.test/build"),
         FakeTag.new("creator", "RunsOn")
-      ]
+      ],
+      imds_support: "v2.0"
     )
     output_image = build_image(
       image_id: "ami-output",
@@ -170,6 +220,7 @@ class CopyAmiTest < Minitest::Test
       )
 
       manifest = JSON.parse(File.read(path))
+      assert_equal "v2.0", output_image.imds_support
       assert_equal "build-digest", manifest.dig("source", "build_provenance_digest")
       assert_equal "ami-output", manifest.dig("outputs", 0, "ami_id")
       digest = Digest::SHA256.file(path).hexdigest
@@ -316,7 +367,7 @@ class CopyAmiTest < Minitest::Test
 
   private
 
-  def build_image(image_id:, name:, state:, public:, tags: [])
+  def build_image(image_id:, name:, state:, public:, tags: [], imds_support: nil)
     FakeImage.new(
       image_id,
       name,
@@ -324,7 +375,8 @@ class CopyAmiTest < Minitest::Test
       public,
       "2026-03-13T07:38:00.000Z",
       [FakeBlockDeviceMapping.new(FakeEbs.new("snap-#{image_id}"))],
-      tags
+      tags,
+      imds_support
     )
   end
 end

@@ -561,6 +561,8 @@ Resources:
                               MinCount=1,
                               MaxCount=1,
                               IamInstanceProfile={"Name": os.environ["INSTANCE_PROFILE_NAME"]},
+                              # IMDSv2 only, also for AMIs published before they were registered that way.
+                              MetadataOptions={"HttpTokens": "required", "HttpEndpoint": "enabled"},
                               NetworkInterfaces=[{
                                   "AssociatePublicIpAddress": True,
                                   "DeviceIndex": 0,
