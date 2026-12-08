@@ -1,31 +1,32 @@
 #!/usr/bin/env ruby
 
-require 'aws-sdk-ec2' # v3
+require 'aws-sdk-ec2'
+require 'base64'
+require 'securerandom'
+require 'shellwords'
 require 'slop'
 
-options = {}
-usage = Slop::Options.new do |opts|
-  opts.banner = "Usage: #{$0} AMI_NAME_OR_ID [--instance-type TYPE]"
-  opts.string '--instance-type', 'Instance type'
-  opts.integer '--volume-size', 'Volume size'
-  opts.integer '--shutdown', 'Shutdown instance after specified minutes (0 to disable, default: 15)', default: 15
-  opts.bool '-h', '--help', 'Show help'
-end
+def parse_options(argv)
+  usage = Slop::Options.new do |opts|
+    opts.banner = "Usage: #{$0} AMI_NAME_OR_ID [--instance-type TYPE]"
+    opts.string '--instance-type', 'Instance type'
+    opts.integer '--volume-size', 'Volume size'
+    opts.integer '--shutdown', 'Shutdown instance after specified minutes (0 to disable, default: 15)', default: 15
+    opts.bool '-h', '--help', 'Show help'
+  end
 
-begin
-  options = usage.parse(ARGV).to_hash
-  ami_name_or_id = ARGV.shift # Get the first argument as AMI name or ID
-  options[:ami_name_or_id] = ami_name_or_id # Assign it to options
-rescue Slop::Error => e
-  puts "Error: #{e.message}"
-  puts
-  puts usage
-  exit 1
-end
+  result = usage.parse(argv)
+  if result[:help]
+    puts usage
+    return nil
+  end
 
-if options[:help]
-  puts usage
-  exit 0
+  ami_name_or_id = result.arguments.first
+  raise Slop::Error, 'An AMI name or ID is required' unless ami_name_or_id
+
+  result.to_hash.merge(ami_name_or_id: ami_name_or_id)
+rescue Slop::Error => error
+  abort "#{error.message}\n#{usage}"
 end
 
 def user_data_linux(shutdown_minutes:)
@@ -73,8 +74,7 @@ systemctl start auto-shutdown.timer
 EOF
 end
 
-def find_latest_ami(options)
-  ec2 = Aws::EC2::Client.new
+def find_latest_ami(ec2, options)
   ami_name_or_id = options[:ami_name_or_id]
   filters = [
     { name: "state", values: ["available"] }
@@ -93,8 +93,8 @@ def find_latest_ami(options)
   [latest.image_id, latest.architecture, latest.platform, latest.block_device_mappings]
 end
 
-def launch_ami(options)
-  ami_id, architecture, platform, block_device_mappings = find_latest_ami(options)
+def launch_ami(options, ec2: Aws::EC2::Client.new, session_launcher: method(:start_ami_session))
+  ami_id, architecture, platform, block_device_mappings = find_latest_ami(ec2, options)
   is_windows = platform == "windows"
   shutdown_minutes = options[:shutdown]
 
@@ -110,21 +110,12 @@ def launch_ami(options)
                   end
 
   puts "Launching #{is_windows ? 'Windows' : 'Linux'} instance with AMI ID: #{ami_id.inspect} and instance type: #{instance_type.inspect}"
-  ec2 = Aws::EC2::Client.new
 
   # Find subnet with test=true tag
   subnet = ec2.describe_subnets(
     filters: [{ name: 'tag:test', values: ['true'] }]
   ).subnets.first
   fail "No subnet found with tag test=true" unless subnet
-  subnet_id = subnet.subnet_id
-
-  # Find security group with test=true tag
-  security_group = ec2.describe_security_groups(
-    filters: [{ name: 'tag:test', values: ['true'] }]
-  ).security_groups.first
-  fail "No security group found with tag test=true" unless security_group
-  security_group_id = security_group.group_id
 
   # Get volume size from AMI block device mappings
   root_device = block_device_mappings.find { |bdm| bdm.device_name == "/dev/sda1" }
@@ -140,8 +131,7 @@ def launch_ami(options)
     instance_type: instance_type,
     min_count: 1,
     max_count: 1,
-    subnet_id: subnet_id,
-    security_group_ids: [security_group_id],
+    subnet_id: subnet.subnet_id,
     instance_initiated_shutdown_behavior: "terminate",
     iam_instance_profile: {
       name: "SSMInstanceProfile"
@@ -165,30 +155,93 @@ def launch_ami(options)
     }]
   }
 
-  instance = ec2.run_instances(instance_params).instances.first
-  puts "Launched instance with ID: #{instance.instance_id}"
+  # SSM initiates outbound connections. The temporary group has no inbound rules.
+  group_name = "launch-ami-#{SecureRandom.hex(8)}"
+  security_group_id = ec2.create_security_group(
+    group_name: group_name,
+    description: 'Temporary group for an SSM test instance launched by launch-ami',
+    vpc_id: subnet.vpc_id,
+    tag_specifications: [{
+      resource_type: 'security-group',
+      tags: [{ key: 'Name', value: group_name }]
+    }]
+  ).group_id
+  puts "Temporary security group: #{security_group_id}"
+  instance_params[:security_group_ids] = [security_group_id]
 
-  # Wait for the instance to be running
-  ec2.wait_until(:instance_running, instance_ids: [instance.instance_id])
-  instance = ec2.describe_instances(instance_ids: [instance.instance_id]).reservations.first.instances.first
+  instance_id = ec2.run_instances(instance_params).instances.first.instance_id
+  puts "Launched instance with ID: #{instance_id}"
 
+  ec2.wait_until(:instance_running, instance_ids: [instance_id])
+  instance = ec2.describe_instances(instance_ids: [instance_id]).reservations.first.instances.first
   puts "Instance Public IP: #{instance.public_ip_address}"
-  
-  username = is_windows ? "Administrator" : "root"
-  cmd = if is_windows
-    %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="powershell"}
-  else
-    %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="sudo -s bash"}
+
+  session_status = session_launcher.call(instance_id, is_windows)
+ensure
+  if security_group_id
+    if instance_id && !shutdown_minutes.positive?
+      puts "Automatic shutdown is disabled. Delete #{security_group_id} after terminating #{instance_id}."
+    else
+      original_error = $!
+      begin
+        if instance_id
+          wait_minutes = session_status == 0 ? shutdown_minutes : 0
+          wait_for_ami_termination(ec2, instance_id, wait_minutes)
+        end
+        delete_launch_security_group(ec2, security_group_id)
+      rescue Aws::EC2::Errors::ServiceError, Aws::Waiters::Errors::WaiterFailed, Seahorse::Client::NetworkingError => error
+        warn "Could not clean up temporary security group #{security_group_id}: #{error.message}"
+        raise unless original_error
+      end
+    end
   end
-  puts cmd
-  
-  # Give the instance a bit more time to initialize SSH, especially for Windows
+end
+
+def start_ami_session(instance_id, is_windows)
+  command = is_windows ? 'powershell' : 'sudo -s bash'
+  args = ['aws', 'ssm', 'start-session', '--target', instance_id,
+          '--document-name', 'AWS-StartInteractiveCommand', '--parameters', "command=#{command}"]
+  puts args.shelljoin
   wait_time = is_windows ? 60 : 12
   puts "Waiting #{wait_time} seconds for SSM to be ready..."
   sleep wait_time
-  
-  exec(cmd)
+  system(*args)
+  status = $?
+  return 1 unless status
+
+  status.exitstatus || (128 + status.termsig)
 end
 
-# Launch instance
-launch_ami(options)
+def wait_for_ami_termination(ec2, instance_id, shutdown_minutes)
+  if shutdown_minutes.positive?
+    puts "Waiting for #{instance_id} to shut down before cleaning up its security group..."
+  else
+    ec2.terminate_instances(instance_ids: [instance_id])
+  end
+  ec2.wait_until(:instance_terminated, instance_ids: [instance_id]) do |waiter|
+    waiter.delay = 15
+    waiter.max_attempts = shutdown_minutes * 4 + 40
+  end
+rescue Aws::EC2::Errors::InvalidInstanceIDNotFound
+  nil
+end
+
+def delete_launch_security_group(ec2, group_id)
+  attempts = 0
+  begin
+    ec2.delete_security_group(group_id: group_id)
+  rescue Aws::EC2::Errors::InvalidGroupNotFound
+    nil
+  rescue Aws::EC2::Errors::DependencyViolation
+    attempts += 1
+    raise if attempts >= 10
+
+    sleep 3
+    retry
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = parse_options(ARGV)
+  exit launch_ami(options) if options
+end
