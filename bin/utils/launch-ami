@@ -143,6 +143,8 @@ def launch_ami(options)
     subnet_id: subnet_id,
     security_group_ids: [security_group_id],
     instance_initiated_shutdown_behavior: "terminate",
+    # Like RunsOn runners: IMDSv2 only, hop limit 2 for containers.
+    metadata_options: { http_tokens: "required", http_put_response_hop_limit: 2 },
     iam_instance_profile: {
       name: "SSMInstanceProfile"
     },

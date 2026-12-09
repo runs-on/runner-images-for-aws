@@ -434,6 +434,8 @@ def launch_instance(ec2:, image:, instance_type:, subnet:, security_group_id:, u
     min_count: 1,
     max_count: 1,
     instance_initiated_shutdown_behavior: 'terminate',
+    # Like RunsOn runners: IMDSv2 only, hop limit 2 for containers.
+    metadata_options: { http_tokens: 'required', http_put_response_hop_limit: 2 },
     user_data: Base64.encode64(user_data),
     block_device_mappings: [
       root_block_device_override(
