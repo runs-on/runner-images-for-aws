@@ -118,6 +118,13 @@ source "amazon-ebs" "build_ebs" {
   ami_name                                  = "${var.ami_name}"
   ami_description                           = "${var.ami_description}"
   ami_virtualization_type                   = "hvm"
+  # IMDSv2 only: on the build instance, and on every instance launched from
+  # the AMI that does not set its own metadata options (HttpTokens=required,
+  # hop limit 2). An AMI cannot go back from v2.0.
+  imds_support = "v2.0"
+  metadata_options {
+    http_tokens = "required"
+  }
   # Make AMIs public for release builds; dev accounts can keep them private.
   ami_groups                                = var.publish_publicly ? ["all"] : []
   ebs_optimized                             = true

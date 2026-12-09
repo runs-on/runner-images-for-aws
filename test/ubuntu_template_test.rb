@@ -32,6 +32,22 @@ class UbuntuTemplateTest < Minitest::Test
   README = File.expand_path("../README.md", __dir__)
   REPRODUCTIONS_WORKFLOW = File.expand_path("../.github/workflows/reproductions.yml", __dir__)
 
+  def test_builds_and_amis_require_imdsv2
+    templates = CONFIG.fetch("images").map do |image|
+      dist = image["id"].split("-").first.sub(/\d+$/, "")
+      File.expand_path("../patches/#{dist}/templates/#{image.fetch("template", image["id"])}.pkr.hcl", __dir__)
+    end.uniq
+
+    offenders = templates.reject do |template|
+      source = File.read(template)[/^source "amazon-[a-z]+" "build_ebs" \{.*?^\}/m]
+      source&.match?(/^\s*imds_support\s*=\s*"v2\.0"$/) &&
+        source.match?(/^\s*metadata_options \{[^}]*http_tokens\s*=\s*"required"/m)
+    end
+
+    assert_operator templates.length, :>=, 10
+    assert_empty offenders.map { |template| File.basename(template) }
+  end
+
   def test_configure_image_data_gets_helper_scripts_env
     offenders = Dir[File.join(TEMPLATE_DIR, "*.pkr.hcl")].filter_map do |template|
       content = File.read(template)
@@ -589,6 +605,14 @@ class UbuntuTemplateTest < Minitest::Test
   def test_only_full_rolaunch_removes_the_systemd_start_deadline
     assert_includes File.read(FULL_ROLAUNCH_SCRIPT), "TimeoutStartSec=infinity"
     refute_includes File.read(MINIMAL_BASE_SCRIPT), "TimeoutStartSec=infinity"
+  end
+
+  def test_minimal_images_ship_mdadm
+    script = File.read(MINIMAL_BASE_SCRIPT)
+    runtime_packages = script[/run_logged_timeout "installing minimal runtime packages".*?\n\n/m]
+
+    refute_nil runtime_packages
+    assert_match(/^\s+mdadm(?:\s+\\)?$/, runtime_packages)
   end
 
   def test_full_rolaunch_powers_off_when_it_fails

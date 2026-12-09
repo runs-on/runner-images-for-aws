@@ -77,6 +77,13 @@ source "amazon-ebs" "build_ebs" {
   associate_public_ip_address               = "true"
   force_deregister                          = "true"
   force_delete_snapshot                     = "true"
+  # IMDSv2 only: on the build instance, and on every instance launched from
+  # the AMI that does not set its own metadata options (HttpTokens=required,
+  # hop limit 2). An AMI cannot go back from v2.0.
+  imds_support = "v2.0"
+  metadata_options {
+    http_tokens = "required"
+  }
 
   communicator   = "winrm"
   winrm_insecure = "true"
