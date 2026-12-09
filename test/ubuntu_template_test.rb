@@ -33,8 +33,7 @@ class UbuntuTemplateTest < Minitest::Test
   REPRODUCTIONS_WORKFLOW = File.expand_path("../.github/workflows/reproductions.yml", __dir__)
 
   def test_builds_and_amis_require_imdsv2
-    # windows22 is deprecated and gets no new work.
-    templates = CONFIG.fetch("images").reject { |image| image["id"] == "windows22-full-x64" }.map do |image|
+    templates = CONFIG.fetch("images").map do |image|
       dist = image["id"].split("-").first.sub(/\d+$/, "")
       File.expand_path("../patches/#{dist}/templates/#{image.fetch("template", image["id"])}.pkr.hcl", __dir__)
     end.uniq
@@ -42,10 +41,10 @@ class UbuntuTemplateTest < Minitest::Test
     offenders = templates.reject do |template|
       source = File.read(template)[/^source "amazon-[a-z]+" "build_ebs" \{.*?^\}/m]
       source&.match?(/^\s*imds_support\s*=\s*"v2\.0"$/) &&
-        source.match?(/^\s*metadata_options \{\s*http_tokens\s*=\s*"required"\s*\}/m)
+        source.match?(/^\s*metadata_options \{[^}]*http_tokens\s*=\s*"required"/m)
     end
 
-    assert_operator templates.length, :>=, 9
+    assert_operator templates.length, :>=, 10
     assert_empty offenders.map { |template| File.basename(template) }
   end
 
