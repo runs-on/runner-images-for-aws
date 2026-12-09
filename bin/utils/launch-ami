@@ -1,31 +1,30 @@
 #!/usr/bin/env ruby
 
-require 'aws-sdk-ec2' # v3
+require 'aws-sdk-ec2'
+require 'base64'
 require 'slop'
 
-options = {}
-usage = Slop::Options.new do |opts|
-  opts.banner = "Usage: #{$0} AMI_NAME_OR_ID [--instance-type TYPE]"
-  opts.string '--instance-type', 'Instance type'
-  opts.integer '--volume-size', 'Volume size'
-  opts.integer '--shutdown', 'Shutdown instance after specified minutes (0 to disable, default: 15)', default: 15
-  opts.bool '-h', '--help', 'Show help'
-end
+def parse_options(argv)
+  usage = Slop::Options.new do |opts|
+    opts.banner = "Usage: #{$0} AMI_NAME_OR_ID [--instance-type TYPE]"
+    opts.string '--instance-type', 'Instance type'
+    opts.integer '--volume-size', 'Volume size'
+    opts.integer '--shutdown', 'Shutdown instance after specified minutes (0 to disable, default: 15)', default: 15
+    opts.bool '-h', '--help', 'Show help'
+  end
 
-begin
-  options = usage.parse(ARGV).to_hash
-  ami_name_or_id = ARGV.shift # Get the first argument as AMI name or ID
-  options[:ami_name_or_id] = ami_name_or_id # Assign it to options
-rescue Slop::Error => e
-  puts "Error: #{e.message}"
-  puts
-  puts usage
-  exit 1
-end
+  result = usage.parse(argv)
+  if result[:help]
+    puts usage
+    return nil
+  end
 
-if options[:help]
-  puts usage
-  exit 0
+  ami_name_or_id = result.arguments.first
+  raise Slop::Error, 'An AMI name or ID is required' unless ami_name_or_id
+
+  result.to_hash.merge(ami_name_or_id: ami_name_or_id)
+rescue Slop::Error => error
+  abort "#{error.message}\n#{usage}"
 end
 
 def user_data_linux(shutdown_minutes:)
@@ -73,8 +72,7 @@ systemctl start auto-shutdown.timer
 EOF
 end
 
-def find_latest_ami(options)
-  ec2 = Aws::EC2::Client.new
+def find_latest_ami(ec2, options)
   ami_name_or_id = options[:ami_name_or_id]
   filters = [
     { name: "state", values: ["available"] }
@@ -93,8 +91,8 @@ def find_latest_ami(options)
   [latest.image_id, latest.architecture, latest.platform, latest.block_device_mappings]
 end
 
-def launch_ami(options)
-  ami_id, architecture, platform, block_device_mappings = find_latest_ami(options)
+def launch_ami(options, ec2: Aws::EC2::Client.new)
+  ami_id, architecture, platform, block_device_mappings = find_latest_ami(ec2, options)
   is_windows = platform == "windows"
   shutdown_minutes = options[:shutdown]
 
@@ -110,7 +108,6 @@ def launch_ami(options)
                   end
 
   puts "Launching #{is_windows ? 'Windows' : 'Linux'} instance with AMI ID: #{ami_id.inspect} and instance type: #{instance_type.inspect}"
-  ec2 = Aws::EC2::Client.new
 
   # Find subnet with test=true tag
   subnet = ec2.describe_subnets(
@@ -118,13 +115,7 @@ def launch_ami(options)
   ).subnets.first
   fail "No subnet found with tag test=true" unless subnet
   subnet_id = subnet.subnet_id
-
-  # Find security group with test=true tag
-  security_group = ec2.describe_security_groups(
-    filters: [{ name: 'tag:test', values: ['true'] }]
-  ).security_groups.first
-  fail "No security group found with tag test=true" unless security_group
-  security_group_id = security_group.group_id
+  security_group_id = launch_security_group(ec2, subnet.vpc_id)
 
   # Get volume size from AMI block device mappings
   root_device = block_device_mappings.find { |bdm| bdm.device_name == "/dev/sda1" }
@@ -175,22 +166,49 @@ def launch_ami(options)
   instance = ec2.describe_instances(instance_ids: [instance.instance_id]).reservations.first.instances.first
 
   puts "Instance Public IP: #{instance.public_ip_address}"
-  
-  username = is_windows ? "Administrator" : "root"
-  cmd = if is_windows
-    %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="powershell"}
-  else
-    %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="sudo -s bash"}
-  end
+
+  shell = is_windows ? "powershell" : "sudo -s bash"
+  cmd = %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="#{shell}"}
   puts cmd
-  
-  # Give the instance a bit more time to initialize SSH, especially for Windows
+
+  # Give the instance a bit more time to start the SSM agent, especially for Windows
   wait_time = is_windows ? 60 : 12
   puts "Waiting #{wait_time} seconds for SSM to be ready..."
   sleep wait_time
-  
+
   exec(cmd)
 end
 
-# Launch instance
-launch_ami(options)
+# The instance only makes outbound connections (SSM), so one group per VPC
+# with no inbound rules serves every launch and never needs cleaning up.
+LAUNCH_SECURITY_GROUP = "launch-ami"
+
+def launch_security_group(ec2, vpc_id)
+  filters = [
+    { name: "vpc-id", values: [vpc_id] },
+    { name: "group-name", values: [LAUNCH_SECURITY_GROUP] }
+  ]
+  existing = ec2.describe_security_groups(filters: filters).security_groups.first
+  return existing.group_id if existing
+
+  ec2.create_security_group(
+    group_name: LAUNCH_SECURITY_GROUP,
+    description: "SSM-only test instances launched by launch-ami (no inbound rules)",
+    vpc_id: vpc_id,
+    tag_specifications: [{
+      resource_type: "security-group",
+      tags: [
+        { key: "Name", value: LAUNCH_SECURITY_GROUP },
+        { key: "application", value: "RunsOn" }
+      ]
+    }]
+  ).group_id
+rescue Aws::EC2::Errors::InvalidGroupDuplicate
+  # Another launch created it first.
+  ec2.describe_security_groups(filters: filters).security_groups.first.group_id
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = parse_options(ARGV)
+  launch_ami(options) if options
+end
