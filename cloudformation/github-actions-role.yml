@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   IAM role assumed through GitHub OIDC by the runner-images-for-aws workflows
-  (build, release, sync, cleanup). Deploy once in the AMI account, then store
-  the RoleArn output as the AWS_ROLE_ARN repository variable.
+  (build, release, sync, cleanup), and the build and direct test network.
+  Deploy once in the AMI build account and region, then store the RoleArn
+  output as the AWS_ROLE_ARN repository variable.
 
 Parameters:
   GitHubRepository:
@@ -30,6 +31,117 @@ Conditions:
   CreateOIDCProvider: !Equals [!Ref ExistingOIDCProviderArn, ""]
 
 Resources:
+  BuildVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.83.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-vpc
+
+  BuildInternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-igw
+
+  BuildVpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref BuildInternetGateway
+      VpcId: !Ref BuildVpc
+
+  BuildRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref BuildVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public
+
+  BuildDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: BuildVpcGatewayAttachment
+    Properties:
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref BuildInternetGateway
+      RouteTableId: !Ref BuildRouteTable
+
+  BuildSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.83.0.0/24
+      MapPublicIpOnLaunch: true
+      VpcId: !Ref BuildVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-a
+        - Key: runner-images-for-aws-network
+          Value: managed
+
+  BuildSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref BuildRouteTable
+      SubnetId: !Ref BuildSubnetA
+
+  BuildSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.83.1.0/24
+      MapPublicIpOnLaunch: true
+      VpcId: !Ref BuildVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-b
+        - Key: runner-images-for-aws-network
+          Value: managed
+
+  BuildSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref BuildRouteTable
+      SubnetId: !Ref BuildSubnetB
+
+  BuildSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      AvailabilityZone: !Select [2, !GetAZs ""]
+      CidrBlock: 10.83.2.0/24
+      MapPublicIpOnLaunch: true
+      VpcId: !Ref BuildVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-public-c
+        - Key: runner-images-for-aws-network
+          Value: managed
+
+  BuildSubnetCRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref BuildRouteTable
+      SubnetId: !Ref BuildSubnetC
+
+  TestSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Outbound-only security group for direct AMI tests via SSM.
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      VpcId: !Ref BuildVpc
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-test-instance
+        - Key: runner-images-for-aws-network
+          Value: managed
+
   GitHubOIDCProvider:
     Type: AWS::IAM::OIDCProvider
     Condition: CreateOIDCProvider
@@ -95,3 +207,9 @@ Outputs:
   RoleArn:
     Description: Store as the AWS_ROLE_ARN repository variable.
     Value: !GetAtt Role.Arn
+  BuildVpcId:
+    Value: !Ref BuildVpc
+  BuildSubnetIds:
+    Value: !Join [",", [!Ref BuildSubnetA, !Ref BuildSubnetB, !Ref BuildSubnetC]]
+  TestSecurityGroupId:
+    Value: !GetAtt TestSecurityGroup.GroupId

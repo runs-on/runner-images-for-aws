@@ -7,6 +7,7 @@ require 'json'
 require 'open-uri'
 require 'open3'
 require 'slop'
+require_relative '../../lib/ami_network'
 require 'tmpdir'
 require 'shellwords'
 require 'timeout'
@@ -109,17 +110,6 @@ def resolve_instance_type(options, image)
   else
     raise "Unsupported architecture #{image.architecture.inspect}"
   end
-end
-
-def resolve_subnet(ec2, subnet_id)
-  return ec2.describe_subnets(subnet_ids: [subnet_id]).subnets.first if subnet_id
-
-  subnet = ec2.describe_subnets(
-    filters: [{ name: 'tag:runner-image-for-aws', values: ['true'] }]
-  ).subnets.first
-  raise 'No subnet found with tag runner-image-for-aws=true' unless subnet
-
-  subnet
 end
 
 def current_public_ip
@@ -397,7 +387,9 @@ image = find_latest_ami(ec2, options[:ami_name_or_id])
 raise "This helper only supports Linux AMIs for now (platform=#{image.platform_details.inspect})" if image.platform&.downcase == 'windows'
 
 instance_type = resolve_instance_type(options, image)
-subnet = resolve_subnet(ec2, options[:subnet_id])
+subnet = AmiNetwork.subnet(
+  ec2, instance_type: instance_type, subnet_id: options[:subnet_id], require_auto_assigned_ip: false
+)
 caller_ip = current_public_ip
 analyze_prefix = options[:ssh_user] == 'root' ? '' : 'sudo '
 remote_script = <<~'EOS'

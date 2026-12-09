@@ -8,6 +8,7 @@ require 'open-uri'
 require 'open3'
 require 'shellwords'
 require 'slop'
+require_relative '../../lib/ami_network'
 require 'tmpdir'
 
 TRACKED_UNITS = %w[
@@ -114,17 +115,6 @@ def resolve_instance_type(options, image)
   else
     raise "Unsupported architecture #{image.architecture.inspect}"
   end
-end
-
-def resolve_subnet(ec2, subnet_id)
-  return ec2.describe_subnets(subnet_ids: [subnet_id]).subnets.first if subnet_id
-
-  subnet = ec2.describe_subnets(
-    filters: [{ name: 'tag:test', values: ['true'] }]
-  ).subnets.first
-  raise 'No subnet found with tag test=true' unless subnet
-
-  subnet
 end
 
 def current_public_ip
@@ -493,9 +483,11 @@ candidate_image = find_latest_ami(ec2, options[:candidate_ami_name_or_id])
 raise "This helper only supports Linux AMIs for now (baseline=#{baseline_image.platform_details.inspect})" if baseline_image.platform&.downcase == 'windows'
 raise "This helper only supports Linux AMIs for now (candidate=#{candidate_image.platform_details.inspect})" if candidate_image.platform&.downcase == 'windows'
 
-subnet = resolve_subnet(ec2, options[:subnet_id])
+instance_type = resolve_instance_type(options, candidate_image)
+subnet = AmiNetwork.subnet(
+  ec2, instance_type: instance_type, subnet_id: options[:subnet_id], require_auto_assigned_ip: false
+)
 caller_ip = current_public_ip
-instance_type = options[:instance_type] || resolve_instance_type(options, candidate_image)
 
 puts "Baseline: #{baseline_image.name} (#{baseline_image.image_id})"
 puts "Candidate: #{candidate_image.name} (#{candidate_image.image_id})"

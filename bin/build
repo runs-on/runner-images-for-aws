@@ -11,10 +11,9 @@ require 'timeout'
 require 'tmpdir'
 require 'time'
 require_relative '../lib/build_provenance'
+require_relative '../lib/ami_network'
 
 IMAGES = YAML.load_file(File.expand_path("../config.yml", __dir__)).fetch("images")
-SUBNET_TAG_KEY = "runner-image-for-aws"
-SUBNET_TAG_VALUE = "true"
 
 options = {}
 
@@ -24,7 +23,7 @@ usage = Slop::Options.new do |opts|
   opts.string '--image-id', 'Image ID', required: true
   opts.string '--image-prefix', 'Image Prefix', default: ENV.fetch('AMI_PREFIX', "runs-on-dev")
   opts.string '--image-version', 'Image Version', default: Time.now.strftime("%Y%m%d%H%M%S")
-  opts.string '--subnet-id', 'Override subnet selection; tags this subnet if no tagged subnet exists', default: nil
+  opts.string '--subnet-id', 'Build in this subnet instead of the managed AMI network', default: nil
   opts.string '--log-file', 'Path to write Packer output (defaults to a temporary file)', default: nil
   opts.string '--region', 'Region', default: ENV.fetch('AWS_DEFAULT_REGION', "us-east-1")
   opts.boolean '--debug', 'Debug mode', default: false
@@ -53,143 +52,6 @@ end
   AWS_DEFAULT_PROFILE
 ].each do |name|
   ENV.delete(name) if ENV[name]&.empty?
-end
-
-def tagged_subnets(ec2_client:, tag_key:, tag_value:)
-  ec2_client.describe_subnets(
-    filters: [
-      { name: "state", values: ["available"] },
-      { name: "tag:#{tag_key}", values: [tag_value] }
-    ]
-  ).subnets
-end
-
-def subnet_route_tables(ec2_client:, subnet:)
-  route_tables = ec2_client.describe_route_tables(
-    filters: [{ name: "association.subnet-id", values: [subnet.subnet_id] }]
-  ).route_tables
-  return route_tables unless route_tables.empty?
-
-  ec2_client.describe_route_tables(
-    filters: [
-      { name: "vpc-id", values: [subnet.vpc_id] },
-      { name: "association.main", values: ["true"] }
-    ]
-  ).route_tables
-end
-
-def subnet_has_public_ipv4_route?(ec2_client:, subnet:)
-  subnet_route_tables(ec2_client: ec2_client, subnet: subnet).any? do |route_table|
-    route_table.routes.any? do |route|
-      route.state == "active" &&
-        route.destination_cidr_block == "0.0.0.0/0" &&
-        route.gateway_id&.start_with?("igw-")
-    end
-  end
-end
-
-def instance_type_offered_in_subnet?(ec2_client:, instance_type:, subnet:)
-  ec2_client.describe_instance_type_offerings(
-    location_type: "availability-zone",
-    filters: [
-      { name: "location", values: [subnet.availability_zone] },
-      { name: "instance-type", values: [instance_type] }
-    ]
-  ).instance_type_offerings.any?
-end
-
-def subnet_rejection_reasons(ec2_client:, subnet:, instance_type:)
-  reasons = []
-
-  # Packer needs inbound SSH from this machine to the temporary instance, so only use public subnets.
-  reasons << "does not auto-assign public IPv4 addresses" unless subnet.map_public_ip_on_launch
-  unless subnet_has_public_ipv4_route?(ec2_client: ec2_client, subnet: subnet)
-    reasons << "has no active 0.0.0.0/0 route to an internet gateway"
-  end
-  unless instance_type_offered_in_subnet?(ec2_client: ec2_client, instance_type: instance_type, subnet: subnet)
-    reasons << "#{instance_type} is not offered in #{subnet.availability_zone}"
-  end
-
-  reasons
-end
-
-def subnet_summary(subnet)
-  "#{subnet.subnet_id} (#{subnet.availability_zone}, vpc #{subnet.vpc_id})"
-end
-
-def preferred_subnet(subnets)
-  # AWS does not guarantee response ordering; prefer the earliest AZ for repeatable builds.
-  subnets.min_by { |subnet| [subnet.availability_zone, subnet.subnet_id] }
-end
-
-def ensure_subnet_tag(ec2_client:, subnet_id:, tag_key:, tag_value:)
-  subnet = ec2_client.describe_subnets(subnet_ids: [subnet_id]).subnets.first
-  existing_value = subnet.tags&.find { |tag| tag.key == tag_key }&.value
-
-  if existing_value == tag_value
-    puts "Subnet #{subnet_id} already tagged #{tag_key}=#{tag_value}"
-  else
-    ec2_client.create_tags(
-      resources: [subnet_id],
-      tags: [{ key: tag_key, value: tag_value }]
-    )
-    puts "Tagged subnet #{subnet_id} with #{tag_key}=#{tag_value}"
-  end
-
-  subnet.subnet_id
-rescue Aws::EC2::Errors::InvalidSubnetIDNotFound
-  fail("Fallback subnet not found: #{subnet_id}")
-end
-
-def resolve_subnet_id(ec2_client:, tag_key:, tag_value:, instance_type:, fallback_subnet_id: nil)
-  subnets = tagged_subnets(ec2_client: ec2_client, tag_key: tag_key, tag_value: tag_value)
-
-  if fallback_subnet_id && !subnets.any? { |subnet| subnet.subnet_id == fallback_subnet_id }
-    puts "No tagged subnet found for #{tag_key}=#{tag_value} matching fallback #{fallback_subnet_id}; tagging fallback subnet"
-    fallback_id = ensure_subnet_tag(
-      ec2_client: ec2_client,
-      subnet_id: fallback_subnet_id,
-      tag_key: tag_key,
-      tag_value: tag_value
-    )
-    subnets = ec2_client.describe_subnets(subnet_ids: [fallback_id]).subnets
-  end
-
-  fail("No subnet found with #{tag_key}=#{tag_value}. Tag a public subnet or pass --subnet-id once to auto-tag it.") if subnets.empty?
-
-  candidates = subnets.map do |subnet|
-    [subnet, subnet_rejection_reasons(ec2_client: ec2_client, subnet: subnet, instance_type: instance_type)]
-  end
-  valid_subnets = candidates.select { |_subnet, reasons| reasons.empty? }.map(&:first)
-
-  if fallback_subnet_id
-    matching = valid_subnets.find { |subnet| subnet.subnet_id == fallback_subnet_id }
-    if matching
-      puts "Using fallback subnet #{subnet_summary(matching)} (#{tag_key}=#{tag_value})"
-      return matching.subnet_id
-    end
-  end
-
-  if valid_subnets.length == 1
-    subnet = valid_subnets.first
-    puts "Using tagged subnet #{subnet_summary(subnet)} (#{tag_key}=#{tag_value})"
-    return subnet.subnet_id
-  end
-
-  details = candidates.map do |subnet, reasons|
-    status = reasons.empty? ? "valid" : reasons.join("; ")
-    "- #{subnet_summary(subnet)}: #{status}"
-  end.join("\n")
-
-  if valid_subnets.empty?
-    fail("No tagged subnet can launch #{instance_type} with public SSH access:\n#{details}")
-  end
-
-  valid_ids = valid_subnets.map(&:subnet_id).sort.join(", ")
-  subnet = preferred_subnet(valid_subnets)
-  puts "Multiple valid tagged subnets found for #{tag_key}=#{tag_value}: #{valid_ids}. Auto-selecting #{subnet_summary(subnet)}. Pass --subnet-id to override."
-  puts details
-  subnet.subnet_id
 end
 
 def run_command_with_log(label:, command:, env:, log_file:, stdout_to_console: false)
@@ -262,15 +124,14 @@ system(sync_script, "--image-id", options[:image_id]) || fail("Failed to materia
 fail "Skipping #{release_dir}, not found" unless Dir.exist?(release_dir)
 
 ami_name = [options[:image_prefix], image['id'], options[:image_version]].join('-')
-legacy_subnet_id = options[:subnet_id] || ENV.fetch('SUBNET_ID', nil)
 network_ec2_client = Aws::EC2::Client.new(region: options[:region])
-resolved_subnet_id = resolve_subnet_id(
-  ec2_client: network_ec2_client,
-  tag_key: SUBNET_TAG_KEY,
-  tag_value: SUBNET_TAG_VALUE,
+subnet = AmiNetwork.subnet(
+  network_ec2_client,
   instance_type: image.fetch('instance_type'),
-  fallback_subnet_id: legacy_subnet_id
+  subnet_id: options[:subnet_id]
 )
+resolved_subnet_id = subnet.subnet_id
+puts "Using AMI subnet #{AmiNetwork.subnet_summary(subnet)}"
 # Images may share a template via the optional `template:` key in config.yml;
 # default is a template named after the image id.
 packer_template_name = image.fetch('template', image['id'])

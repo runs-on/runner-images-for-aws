@@ -3,11 +3,13 @@
 require 'aws-sdk-ec2'
 require 'base64'
 require 'slop'
+require_relative '../../lib/ami_network'
 
 def parse_options(argv)
   usage = Slop::Options.new do |opts|
     opts.banner = "Usage: #{$0} AMI_NAME_OR_ID [--instance-type TYPE]"
     opts.string '--instance-type', 'Instance type'
+    opts.string '--subnet-id', 'Select a subnet with a managed AMI test security group'
     opts.integer '--volume-size', 'Volume size'
     opts.integer '--shutdown', 'Shutdown instance after specified minutes (0 to disable, default: 15)', default: 15
     opts.bool '-h', '--help', 'Show help'
@@ -109,13 +111,8 @@ def launch_ami(options, ec2: Aws::EC2::Client.new)
 
   puts "Launching #{is_windows ? 'Windows' : 'Linux'} instance with AMI ID: #{ami_id.inspect} and instance type: #{instance_type.inspect}"
 
-  # Find subnet with test=true tag
-  subnet = ec2.describe_subnets(
-    filters: [{ name: 'tag:test', values: ['true'] }]
-  ).subnets.first
-  fail "No subnet found with tag test=true" unless subnet
-  subnet_id = subnet.subnet_id
-  security_group_id = launch_security_group(ec2, subnet.vpc_id)
+  subnet = AmiNetwork.subnet(ec2, instance_type: instance_type, subnet_id: options[:subnet_id])
+  security_group_id = AmiNetwork.test_security_group(ec2, subnet.vpc_id)
 
   # Get volume size from AMI block device mappings
   root_device = block_device_mappings.find { |bdm| bdm.device_name == "/dev/sda1" }
@@ -131,7 +128,7 @@ def launch_ami(options, ec2: Aws::EC2::Client.new)
     instance_type: instance_type,
     min_count: 1,
     max_count: 1,
-    subnet_id: subnet_id,
+    subnet_id: subnet.subnet_id,
     security_group_ids: [security_group_id],
     instance_initiated_shutdown_behavior: "terminate",
     # Like RunsOn runners: IMDSv2 only, hop limit 2 for containers.
@@ -177,35 +174,6 @@ def launch_ami(options, ec2: Aws::EC2::Client.new)
   sleep wait_time
 
   exec(cmd)
-end
-
-# The instance only makes outbound connections (SSM), so one group per VPC
-# with no inbound rules serves every launch and never needs cleaning up.
-LAUNCH_SECURITY_GROUP = "launch-ami"
-
-def launch_security_group(ec2, vpc_id)
-  filters = [
-    { name: "vpc-id", values: [vpc_id] },
-    { name: "group-name", values: [LAUNCH_SECURITY_GROUP] }
-  ]
-  existing = ec2.describe_security_groups(filters: filters).security_groups.first
-  return existing.group_id if existing
-
-  ec2.create_security_group(
-    group_name: LAUNCH_SECURITY_GROUP,
-    description: "SSM-only test instances launched by launch-ami (no inbound rules)",
-    vpc_id: vpc_id,
-    tag_specifications: [{
-      resource_type: "security-group",
-      tags: [
-        { key: "Name", value: LAUNCH_SECURITY_GROUP },
-        { key: "application", value: "RunsOn" }
-      ]
-    }]
-  ).group_id
-rescue Aws::EC2::Errors::InvalidGroupDuplicate
-  # Another launch created it first.
-  ec2.describe_security_groups(filters: filters).security_groups.first.group_id
 end
 
 if $PROGRAM_NAME == __FILE__
