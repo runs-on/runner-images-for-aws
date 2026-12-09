@@ -398,6 +398,7 @@ run_logged_timeout "installing minimal runtime packages" "$CHROOT_APT_TIMEOUT_SE
     openssh-server \
     ca-certificates \
     iproute2 \
+    mdadm \
     ncdu \
     sudo \
     systemd-sysv \

@@ -591,6 +591,14 @@ class UbuntuTemplateTest < Minitest::Test
     refute_includes File.read(MINIMAL_BASE_SCRIPT), "TimeoutStartSec=infinity"
   end
 
+  def test_minimal_images_ship_mdadm
+    script = File.read(MINIMAL_BASE_SCRIPT)
+    runtime_packages = script[/run_logged_timeout "installing minimal runtime packages".*?\n\n/m]
+
+    refute_nil runtime_packages
+    assert_match(/^\s+mdadm(?:\s+\\)?$/, runtime_packages)
+  end
+
   def test_full_rolaunch_powers_off_when_it_fails
     unit = File.read(FULL_ROLAUNCH_SCRIPT)[/cat > \/etc\/systemd\/system\/rolaunch\.service <<'EOF'\n(.*?)\nEOF\n/m, 1]
 
