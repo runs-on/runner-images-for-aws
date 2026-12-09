@@ -10,76 +10,51 @@ class LaunchAmiTest < Minitest::Test
       creation_date: '2026-12-08T10:00:00Z', block_device_mappings: []
     }])
     @ec2.stub_responses(:describe_subnets, subnets: [{subnet_id: 'subnet-test', vpc_id: 'vpc-test'}])
-    @ec2.stub_responses(:create_security_group, group_id: 'sg-temp')
+    @ec2.stub_responses(:describe_security_groups, security_groups: [])
+    @ec2.stub_responses(:create_security_group, group_id: 'sg-new')
     @ec2.stub_responses(:run_instances, instances: [{instance_id: 'i-test'}])
-    running = {reservations: [{instances: [{instance_id: 'i-test', state: {name: 'running'}}]}]}
-    terminated = {reservations: [{instances: [{instance_id: 'i-test', state: {name: 'terminated'}}]}]}
-    @ec2.stub_responses(:describe_instances, [running, running, terminated])
-    @ec2.stub_responses(:delete_security_group, {})
-    @options = {ami_name_or_id: 'ami-test', shutdown: 15}
+    @ec2.stub_responses(:describe_instances, reservations: [{instances: [{instance_id: 'i-test', state: {name: 'running'}}]}])
   end
 
-  def test_launch_uses_a_group_in_the_subnet_vpc_without_inbound_rules
-    session = ->(id, windows) {
-      assert_equal ['i-test', false], [id, windows]
-      0
-    }
-
-    capture_io { assert_equal 0, launch_ami(@options, ec2: @ec2, session_launcher: session) }
-
-    operations = @ec2.api_requests.map { |request| request[:operation_name] }
-    assert_equal 'vpc-test', request_params(:create_security_group)[:vpc_id]
-    assert_equal ['sg-temp'], request_params(:run_instances)[:security_group_ids]
-    assert_equal 'sg-temp', request_params(:delete_security_group)[:group_id]
-    assert_equal :describe_instances, operations[-2]
-    assert_equal :delete_security_group, operations.last
-    refute_includes operations, :authorize_security_group_ingress
-    refute_includes operations, :describe_security_groups
-    refute_includes operations, :terminate_instances
+  # launch_ami ends by replacing the process with the SSM session.
+  def exec(cmd)
+    @exec_cmd = cmd
   end
 
-  def test_failed_launch_cleans_up_the_unattached_group
-    @ec2.stub_responses(:run_instances, 'InsufficientInstanceCapacity')
+  def sleep(_seconds); end
 
-    capture_io do
-      assert_raises(Aws::EC2::Errors::InsufficientInstanceCapacity) do
-        launch_ami(@options, ec2: @ec2, session_launcher: ->(*) { flunk 'No session expected' })
-      end
-    end
+  def test_launch_creates_a_group_without_inbound_rules_in_the_subnet_vpc
+    capture_io { launch_ami({ami_name_or_id: 'ami-test', shutdown: 15}, ec2: @ec2) }
 
-    assert_equal 'sg-temp', request_params(:delete_security_group)[:group_id]
-    assert_nil request_params(:terminate_instances)
+    create = request_params(:create_security_group)
+    assert_equal ['launch-ami', 'vpc-test'], create.values_at(:group_name, :vpc_id)
+    assert_equal ['sg-new'], request_params(:run_instances)[:security_group_ids]
+    refute request_params(:authorize_security_group_ingress)
+    assert_includes @exec_cmd, 'aws ssm start-session --target i-test '
   end
 
-  def test_failed_session_terminates_the_timed_instance_then_cleans_up
-    capture_io do
-      assert_equal 17, launch_ami(@options, ec2: @ec2, session_launcher: ->(*) { 17 })
-    end
+  def test_launch_reuses_the_existing_group
+    @ec2.stub_responses(:describe_security_groups, security_groups: [{group_id: 'sg-existing'}])
 
-    assert_equal ['i-test'], request_params(:terminate_instances)[:instance_ids]
-    assert_equal :delete_security_group, @ec2.api_requests.last[:operation_name]
+    capture_io { launch_ami({ami_name_or_id: 'ami-test', shutdown: 15}, ec2: @ec2) }
+
+    assert_equal [{name: 'vpc-id', values: ['vpc-test']}, {name: 'group-name', values: ['launch-ami']}],
+                 request_params(:describe_security_groups)[:filters]
+    refute request_params(:create_security_group)
+    assert_equal ['sg-existing'], request_params(:run_instances)[:security_group_ids]
   end
 
-  def test_shutdown_zero_preserves_the_running_instance_and_its_group
-    stdout, = capture_io do
-      assert_equal 0, launch_ami(@options.merge(shutdown: 0), ec2: @ec2, session_launcher: ->(*) { 0 })
-    end
+  def test_group_created_by_a_concurrent_launch_is_reused
+    @ec2.stub_responses(:describe_security_groups, [{security_groups: []}, {security_groups: [{group_id: 'sg-other'}]}])
+    @ec2.stub_responses(:create_security_group, 'InvalidGroup.Duplicate')
 
-    assert_nil request_params(:terminate_instances)
-    assert_nil request_params(:delete_security_group)
-    assert_includes stdout, 'Delete sg-temp after terminating i-test.'
+    assert_equal 'sg-other', launch_security_group(@ec2, 'vpc-test')
   end
 
-  def test_shutdown_zero_preserves_the_instance_when_session_start_is_interrupted
-    stdout, = capture_io do
-      assert_raises(Interrupt) do
-        launch_ami(@options.merge(shutdown: 0), ec2: @ec2, session_launcher: ->(*) { raise Interrupt })
-      end
-    end
+  def test_ami_argument_may_follow_options
+    options = parse_options(['--shutdown', '0', 'ubuntu24-full-x64'])
 
-    assert_nil request_params(:terminate_instances)
-    assert_nil request_params(:delete_security_group)
-    assert_includes stdout, 'Delete sg-temp after terminating i-test.'
+    assert_equal ['ubuntu24-full-x64', 0], options.values_at(:ami_name_or_id, :shutdown)
   end
 
   private

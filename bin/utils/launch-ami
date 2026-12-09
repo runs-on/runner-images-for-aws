@@ -2,8 +2,6 @@
 
 require 'aws-sdk-ec2'
 require 'base64'
-require 'securerandom'
-require 'shellwords'
 require 'slop'
 
 def parse_options(argv)
@@ -93,7 +91,7 @@ def find_latest_ami(ec2, options)
   [latest.image_id, latest.architecture, latest.platform, latest.block_device_mappings]
 end
 
-def launch_ami(options, ec2: Aws::EC2::Client.new, session_launcher: method(:start_ami_session))
+def launch_ami(options, ec2: Aws::EC2::Client.new)
   ami_id, architecture, platform, block_device_mappings = find_latest_ami(ec2, options)
   is_windows = platform == "windows"
   shutdown_minutes = options[:shutdown]
@@ -116,6 +114,8 @@ def launch_ami(options, ec2: Aws::EC2::Client.new, session_launcher: method(:sta
     filters: [{ name: 'tag:test', values: ['true'] }]
   ).subnets.first
   fail "No subnet found with tag test=true" unless subnet
+  subnet_id = subnet.subnet_id
+  security_group_id = launch_security_group(ec2, subnet.vpc_id)
 
   # Get volume size from AMI block device mappings
   root_device = block_device_mappings.find { |bdm| bdm.device_name == "/dev/sda1" }
@@ -131,7 +131,8 @@ def launch_ami(options, ec2: Aws::EC2::Client.new, session_launcher: method(:sta
     instance_type: instance_type,
     min_count: 1,
     max_count: 1,
-    subnet_id: subnet.subnet_id,
+    subnet_id: subnet_id,
+    security_group_ids: [security_group_id],
     instance_initiated_shutdown_behavior: "terminate",
     # Like RunsOn runners: IMDSv2 only, hop limit 2 for containers.
     metadata_options: { http_tokens: "required", http_put_response_hop_limit: 2 },
@@ -157,93 +158,57 @@ def launch_ami(options, ec2: Aws::EC2::Client.new, session_launcher: method(:sta
     }]
   }
 
-  # SSM initiates outbound connections. The temporary group has no inbound rules.
-  group_name = "launch-ami-#{SecureRandom.hex(8)}"
-  security_group_id = ec2.create_security_group(
-    group_name: group_name,
-    description: 'Temporary group for an SSM test instance launched by launch-ami',
-    vpc_id: subnet.vpc_id,
-    tag_specifications: [{
-      resource_type: 'security-group',
-      tags: [{ key: 'Name', value: group_name }]
-    }]
-  ).group_id
-  puts "Temporary security group: #{security_group_id}"
-  instance_params[:security_group_ids] = [security_group_id]
+  instance = ec2.run_instances(instance_params).instances.first
+  puts "Launched instance with ID: #{instance.instance_id}"
 
-  instance_id = ec2.run_instances(instance_params).instances.first.instance_id
-  puts "Launched instance with ID: #{instance_id}"
+  # Wait for the instance to be running
+  ec2.wait_until(:instance_running, instance_ids: [instance.instance_id])
+  instance = ec2.describe_instances(instance_ids: [instance.instance_id]).reservations.first.instances.first
 
-  ec2.wait_until(:instance_running, instance_ids: [instance_id])
-  instance = ec2.describe_instances(instance_ids: [instance_id]).reservations.first.instances.first
   puts "Instance Public IP: #{instance.public_ip_address}"
 
-  session_status = session_launcher.call(instance_id, is_windows)
-ensure
-  if security_group_id
-    if instance_id && !shutdown_minutes.positive?
-      puts "Automatic shutdown is disabled. Delete #{security_group_id} after terminating #{instance_id}."
-    else
-      original_error = $!
-      begin
-        if instance_id
-          wait_minutes = session_status == 0 ? shutdown_minutes : 0
-          wait_for_ami_termination(ec2, instance_id, wait_minutes)
-        end
-        delete_launch_security_group(ec2, security_group_id)
-      rescue Aws::EC2::Errors::ServiceError, Aws::Waiters::Errors::WaiterFailed, Seahorse::Client::NetworkingError => error
-        warn "Could not clean up temporary security group #{security_group_id}: #{error.message}"
-        raise unless original_error
-      end
-    end
-  end
-end
+  shell = is_windows ? "powershell" : "sudo -s bash"
+  cmd = %{aws ssm start-session --target #{instance.instance_id} --document-name AWS-StartInteractiveCommand --parameters command="#{shell}"}
+  puts cmd
 
-def start_ami_session(instance_id, is_windows)
-  command = is_windows ? 'powershell' : 'sudo -s bash'
-  args = ['aws', 'ssm', 'start-session', '--target', instance_id,
-          '--document-name', 'AWS-StartInteractiveCommand', '--parameters', "command=#{command}"]
-  puts args.shelljoin
+  # Give the instance a bit more time to start the SSM agent, especially for Windows
   wait_time = is_windows ? 60 : 12
   puts "Waiting #{wait_time} seconds for SSM to be ready..."
   sleep wait_time
-  system(*args)
-  status = $?
-  return 1 unless status
 
-  status.exitstatus || (128 + status.termsig)
+  exec(cmd)
 end
 
-def wait_for_ami_termination(ec2, instance_id, shutdown_minutes)
-  if shutdown_minutes.positive?
-    puts "Waiting for #{instance_id} to shut down before cleaning up its security group..."
-  else
-    ec2.terminate_instances(instance_ids: [instance_id])
-  end
-  ec2.wait_until(:instance_terminated, instance_ids: [instance_id]) do |waiter|
-    waiter.delay = 15
-    waiter.max_attempts = shutdown_minutes * 4 + 40
-  end
-rescue Aws::EC2::Errors::InvalidInstanceIDNotFound
-  nil
-end
+# The instance only makes outbound connections (SSM), so one group per VPC
+# with no inbound rules serves every launch and never needs cleaning up.
+LAUNCH_SECURITY_GROUP = "launch-ami"
 
-def delete_launch_security_group(ec2, group_id)
-  attempts = 0
-  begin
-    ec2.delete_security_group(group_id: group_id)
-  rescue Aws::EC2::Errors::InvalidGroupNotFound
-    nil
-  rescue Aws::EC2::Errors::DependencyViolation
-    attempts += 1
-    raise if attempts >= 10
+def launch_security_group(ec2, vpc_id)
+  filters = [
+    { name: "vpc-id", values: [vpc_id] },
+    { name: "group-name", values: [LAUNCH_SECURITY_GROUP] }
+  ]
+  existing = ec2.describe_security_groups(filters: filters).security_groups.first
+  return existing.group_id if existing
 
-    sleep 3
-    retry
-  end
+  ec2.create_security_group(
+    group_name: LAUNCH_SECURITY_GROUP,
+    description: "SSM-only test instances launched by launch-ami (no inbound rules)",
+    vpc_id: vpc_id,
+    tag_specifications: [{
+      resource_type: "security-group",
+      tags: [
+        { key: "Name", value: LAUNCH_SECURITY_GROUP },
+        { key: "application", value: "RunsOn" }
+      ]
+    }]
+  ).group_id
+rescue Aws::EC2::Errors::InvalidGroupDuplicate
+  # Another launch created it first.
+  ec2.describe_security_groups(filters: filters).security_groups.first.group_id
 end
 
 if $PROGRAM_NAME == __FILE__
   options = parse_options(ARGV)
-  exit launch_ami(options) if options
+  launch_ami(options) if options
 end
