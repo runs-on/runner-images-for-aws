@@ -101,6 +101,16 @@ For instance, for the `ubuntu22-full-x64` image, search for:
 * On every Ubuntu image, `apt-get` waits up to 120 seconds for the dpkg lock instead of failing at once (`DPkg::Lock::Timeout`). An AWS account that has Amazon Inspector, Patch Manager or a Distributor association installs packages on each new instance a few seconds after the SSM agent registers, and a job that runs `apt-get install` in those seconds otherwise fails with `Could not get lock /var/lib/dpkg/lock-frontend`. `dpkg` run directly still fails at once.
 * For local validation, set `AMI_PUBLIC=false` to keep a full Ubuntu AMI private.
 
+## Build and direct test network
+
+Update [the GitHub Actions CloudFormation stack](cloudformation/github-actions-role.yml) in the AMI build account in `us-east-1` before merging the workflow change. Keep the existing IAM parameters and review the change set. The stack creates a dedicated VPC, three public subnets, internet routing, and an outbound-only security group for `bin/utils/launch-ami` sessions through Systems Manager.
+
+The build and direct-test commands discover the stack's tagged subnets in their selected region. They choose an available subnet with a public IPv4 route that offers the requested instance type. To use a different subnet, pass `--subnet-id` explicitly. `launch-ami` also requires the stack-managed test security group in that VPC. AMI copies do not need a build VPC in each destination region.
+
+Packer uses temporary security groups in the build VPC for SSH or WinRM from the builder's public IP. The boot measurement utilities also use caller-IP-scoped temporary groups. No standing inbound rules are added to the test group. The release workflow's functional tests still run on the separate RunsOn `env=bootstrap` stack, as does the associated runner provisioning. Inspector retains its own VPC.
+
+Verify a build and an SSM test launch on the new network, and verify Windows WinRM with a Windows build, before removing the old subnets. Keep the GitHub `SUBNET_ID` secret until the workflow has switched over and any builds using the old workflow have finished. The updated workflow uses stack discovery, so the secret can then be removed.
+
 ## Build provenance
 
 `releases/` is generated build input and is not committed. `upstream.lock.yml`

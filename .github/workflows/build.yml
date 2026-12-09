@@ -30,8 +30,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      SUBNET_ID: ${{ secrets.SUBNET_ID }}
     outputs:
       ami_name: ${{ steps.build.outputs.ami_name }}
       ami_id: ${{ steps.build.outputs.ami_id }}
