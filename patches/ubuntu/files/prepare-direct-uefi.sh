@@ -286,11 +286,23 @@ main() {
     case "${argument}" in
       BOOT_IMAGE=*|initrd=*|initrdfail|initrdless_boot_fallback_triggered)
         ;;
+      ro|rw)
+        # Mount root read-write directly so systemd skips fsck-root and
+        # systemd-remount-fs on every runner boot (deduped if GRUB passed both).
+        [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+="${kernel_cmdline:+ }rw"
+        ;;
+      rootflags=*)
+        local flags="${argument#rootflags=}"
+        [[ ",${flags}," == *,discard,* ]] || flags="${flags},discard"
+        [[ ",${flags}," == *,errors=remount-ro,* ]] || flags="${flags},errors=remount-ro"
+        kernel_cmdline+="${kernel_cmdline:+ }rootflags=${flags}"
+        ;;
       *)
         kernel_cmdline+="${kernel_cmdline:+ }${argument}"
         ;;
     esac
   done
+  [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+=" rw"
   for argument in "${skip_ps2_arguments[@]}" "${console_arguments[@]}" "${network_arguments[@]}"; do
     [[ " ${kernel_cmdline} " == *" ${argument} "* ]] || kernel_cmdline+=" ${argument}"
   done

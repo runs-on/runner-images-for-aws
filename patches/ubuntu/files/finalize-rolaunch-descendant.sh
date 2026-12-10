@@ -17,6 +17,7 @@ systemctl start rolaunch.service
 systemctl is-active --quiet rolaunch.service
 
 # Descendant package provisioning may restore distro enablement defaults.
+systemctl set-default multi-user.target
 systemctl disable netavark-dhcp-proxy.service udisks2.service
 systemctl enable netavark-dhcp-proxy.socket
 rm -f \
@@ -31,6 +32,7 @@ rm -f \
   /var/lib/rolaunch/runs-on-user-data.done \
   /var/lib/rolaunch/timings.json \
   /var/lib/rolaunch/user-data.sh
+rm -rf /var/lib/rolaunch/prefetched
 
 # Descendants retain the parent's direct networkd configuration and must not
 # reuse a netplan file generated for their builder instance.

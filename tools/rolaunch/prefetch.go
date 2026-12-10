@@ -21,6 +21,8 @@ const (
 	runnerPrefetchWorkers = 32
 	// Big files (node is ~100 MB) are read in pieces by several workers.
 	runnerPrefetchChunk = 4 << 20
+	// Per-worker read buffer; 32 * 256 KiB = 8 MiB avoids a 128 MiB heap spike.
+	runnerPrefetchReadBuf = 256 << 10
 )
 
 // prefetchRunnerFiles reads the GitHub runner's own files and its newest
@@ -77,14 +79,14 @@ func prefetchRunnerFiles(ctx context.Context, home string) (int64, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			buf := make([]byte, runnerPrefetchChunk)
+			buf := make([]byte, runnerPrefetchReadBuf)
 			for ctx.Err() == nil {
 				i := next.Add(1) - 1
 				if i >= int64(len(chunks)) {
 					return
 				}
 				c := chunks[i]
-				n, err := readAt(c.path, buf[:c.size], c.offset)
+				n, err := readAt(c.path, buf, c.offset, c.size)
 				read.Add(int64(n))
 				if err != nil {
 					errOnce.Do(func() { firstErr = err })
@@ -100,18 +102,33 @@ func prefetchRunnerFiles(ctx context.Context, home string) (int64, error) {
 	return read.Load(), firstErr
 }
 
-func readAt(path string, buf []byte, offset int64) (int, error) {
+func readAt(path string, buf []byte, offset, size int64) (int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
-	n, err := f.ReadAt(buf, offset)
-	if errors.Is(err, io.EOF) {
-		// The file shrank since it was listed: what was read still counts.
-		err = nil
+	total := 0
+	for remaining := size; remaining > 0; {
+		want := len(buf)
+		if int64(want) > remaining {
+			want = int(remaining)
+		}
+		n, err := f.ReadAt(buf[:want], offset+int64(total))
+		total += n
+		remaining -= int64(n)
+		if errors.Is(err, io.EOF) {
+			// The file shrank since it was listed: what was read still counts.
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+		if n == 0 {
+			return total, nil
+		}
 	}
-	return n, err
+	return total, nil
 }
 
 // newestNode is the runner's newest Node (externals/node24 over node20),

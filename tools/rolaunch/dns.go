@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,16 +58,71 @@ func upstreamNameservers(path string) []string {
 	return servers
 }
 
+// networkdLinkNameservers reads DNS servers recorded by systemd-networkd in
+// /run/systemd/netif/links/* when systemd-resolved has not yet written its
+// upstream resolv.conf.
+func networkdLinkNameservers(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var servers []string
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		values := readKeyValueFile(filepath.Join(dir, entry.Name()))
+		for _, field := range strings.Fields(values["DNS"]) {
+			ip := net.ParseIP(field)
+			if ip == nil {
+				continue
+			}
+			addr := net.JoinHostPort(ip.String(), "53")
+			if _, ok := seen[addr]; ok {
+				continue
+			}
+			seen[addr] = struct{}{}
+			servers = append(servers, addr)
+		}
+	}
+	return servers
+}
+
+func defaultUpstreamNameservers() []string {
+	if servers := upstreamNameservers(resolvedUpstreamConfig); len(servers) > 0 {
+		return servers
+	}
+	return networkdLinkNameservers(defaultNetworkdLinksPath)
+}
+
 // newQuickRetryResolver returns a Go resolver whose queries wait at most
 // queryTimeout for an answer, until queries have gone unanswered for window.
 // With servers, its queries go to them in turn instead of to the configured
 // nameservers.
 func newQuickRetryResolver(queryTimeout, window time.Duration, servers []string) *net.Resolver {
-	var next atomic.Uint32
+	return newQuickRetryResolverWithDiscovery(queryTimeout, window, func() []string { return servers })
+}
+
+func newQuickRetryResolverWithDiscovery(queryTimeout, window time.Duration, discover func() []string) *net.Resolver {
+	var (
+		next       atomic.Uint32
+		serversMu  sync.Mutex
+		cachedList []string
+	)
 	quick := &quickRetry{limit: queryTimeout, window: window}
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			serversMu.Lock()
+			servers := cachedList
+			if len(servers) == 0 && discover != nil {
+				servers = discover()
+				if len(servers) > 0 {
+					cachedList = servers
+				}
+			}
+			serversMu.Unlock()
 			if len(servers) > 0 {
 				address = servers[int(next.Add(1)-1)%len(servers)]
 			}

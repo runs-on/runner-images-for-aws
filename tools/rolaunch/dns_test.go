@@ -210,6 +210,23 @@ func TestUpstreamNameserversReadsResolvedUpstreamConfig(t *testing.T) {
 	}
 }
 
+func TestNetworkdLinkNameserversReadsLinkDNS(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "1"), []byte("ADMIN_STATE=unmanaged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2"), []byte("ADMIN_STATE=configured\nDNS=172.31.0.2 fd00:ec2::253\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := networkdLinkNameservers(dir)
+	want := []string{"172.31.0.2:53", "[fd00:ec2::253]:53"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func TestCapDeadline(t *testing.T) {
 	t.Parallel()
 

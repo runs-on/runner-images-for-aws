@@ -621,4 +621,40 @@ class UbuntuTemplateTest < Minitest::Test
     assert_match(/\[Unit\]\n(?:[^\[\n].*\n)*FailureAction=poweroff\n/, "#{unit}\n")
     assert_includes File.read(README), "powers the instance off"
   end
+
+  def test_ubuntu26_full_skips_upx_for_rolaunch
+    patch_lib = File.read(PATCH_LIB)
+    fn = patch_lib[/build_rolaunch\(\) \{.*?\n\}/m]
+
+    refute_nil fn
+    assert_includes fn, "ubuntu26-full-*)"
+    assert_operator fn.index("ubuntu26-full-*)"), :<, fn.index('upx -f -1 "$rolaunch_bin"')
+  end
+
+  def test_ubuntu26_full_strips_ext4_orphan_file_during_build_reboot
+    runner_user = File.read(RUNNER_USER_SCRIPT)
+    after_reboot = File.read(AFTER_REBOOT_SCRIPT)
+
+    assert_includes runner_user, "99runs-on-strip-orphan"
+    assert_includes runner_user, 'tune2fs -O ^orphan_file "$dev"'
+    assert_includes runner_user, "grub-editenv /boot/grub/grubenv set initrdfail=1"
+    assert_includes after_reboot, "rm -rf /usr/lib/dracut/modules.d/99runs-on-strip-orphan /etc/dracut.conf.d/99-runs-on-strip-orphan.conf"
+    assert_includes after_reboot, "ext4 orphan_file was not stripped during build reboot"
+  end
+
+  def test_ubuntu26_full_fast_boot_systemd_and_rw_root
+    full = File.read(FULL_ROLAUNCH_SCRIPT)
+    direct = File.read(File.expand_path("../patches/ubuntu/files/prepare-direct-uefi.sh", __dir__))
+
+    assert_includes full, "systemctl set-default multi-user.target"
+    assert_includes full, "/etc/systemd/system-generators/"
+    assert_includes full, "After=systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service"
+    assert_includes full, "systemd-udev-trigger.service.d/10-prioritize-net.conf"
+    assert_includes full, "--subsystem-match=net --action=add --settle"
+    assert_includes full, "systemd-remount-fs.service.d/10-skip-if-rw.conf"
+    assert_includes full, "ConditionPathIsReadWrite=!/"
+    assert_includes full, "runs-on-ec2-blacklist.conf"
+    assert_includes direct, "errors=remount-ro"
+    assert_includes direct, 'kernel_cmdline+="${kernel_cmdline:+ }rw"'
+  end
 end
