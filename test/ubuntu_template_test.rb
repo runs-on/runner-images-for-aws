@@ -734,6 +734,7 @@ class UbuntuTemplateTest < Minitest::Test
     ].each do |generator|
       refute_includes full, generator, "descendant-usable generator #{generator} must remain unmasked"
     end
+    assert_includes full, "systemd-analyze verify --man=no rolaunch.service systemd-networkd.service systemd-udev-trigger.service"
     refute_includes descendant, "set-default"
     assert_includes direct, "errors=remount-ro"
     assert_includes direct, 'panic=-1'

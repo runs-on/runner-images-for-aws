@@ -416,7 +416,7 @@ rm -rf /var/lib/rolaunch/prefetched
 
 systemctl daemon-reload
 systemctl enable rolaunch.service
-systemd-analyze verify rolaunch.service systemd-networkd.service systemd-udev-trigger.service
+systemd-analyze verify --man=no rolaunch.service systemd-networkd.service systemd-udev-trigger.service
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*
