@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+#
+# Systemd unit ownership (Ubuntu 26 full images):
+# - runner-finalize-units.sh: shared base disables/masks (timers, apt/snap, etc.)
+# - configure-full-rolaunch.sh (this script): base full-image rolaunch contract
+#   (rolaunch.service, networkd/resolved, default target, unused generators/units)
+# - finalize-rolaunch-descendant.sh: descendant-only re-enforcement after extra
+#   package installs (must not override descendant default.target or custom units)
 
 set -euo pipefail
 

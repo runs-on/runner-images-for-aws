@@ -120,7 +120,7 @@ patch_script = File.expand_path("../bin/patch/#{dist}-#{arch}", __dir__)
 fail "Patch script not found: #{patch_script}" unless File.exist?(patch_script)
 
 sync_script = File.expand_path("../bin/sync", __dir__)
-system(sync_script, "--image-id", options[:image_id]) || fail("Failed to materialize #{release_dir}")
+system(sync_script, "--image-id", options[:image_id], "--no-patch") || fail("Failed to materialize #{release_dir}")
 fail "Skipping #{release_dir}, not found" unless Dir.exist?(release_dir)
 
 ami_name = [options[:image_prefix], image['id'], options[:image_version]].join('-')
@@ -167,6 +167,8 @@ FileUtils.rm_rf("integrations") && Dir.mkdir("integrations")
 {
   "runs-on/runner-images-for-stepsecurity" => "integrations/stepsecurity"
 }.each do |repo, path|
+  next unless packer_template_content.include?(path)
+
   if options[:debug]
     puts "debug mode: copying local repo #{repo} to #{path}"
     puts "debug mode copy skipped from helper logging (requires shell expansion)"

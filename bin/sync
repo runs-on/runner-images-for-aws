@@ -11,9 +11,10 @@ UPSTREAM = YAML.safe_load_file(File.expand_path("../upstream.lock.yml", __dir__)
 options = {}
 
 usage = Slop::Options.new do |opts|
-  opts.banner = "Usage: #{$0} [--image-id IMAGE_ID] [--dist-prefix PREFIX]"
+  opts.banner = "Usage: #{$0} [--image-id IMAGE_ID] [--dist-prefix PREFIX] [--no-patch]"
   opts.string '--image-id', 'Image ID', required: false
   opts.string '--dist-prefix', 'Only sync images whose dist starts with this prefix (e.g. ubuntu, windows)', required: false
+  opts.bool '--no-patch', 'Skip running the patch script after syncing', default: false
 end
 
 begin
@@ -65,7 +66,9 @@ begin
       FileUtils.rm_rf("#{release_dir}/#{useless_dir}") unless useless_dir =~ %r{#{dist.sub(/[0-9]+/, '')}}
     end
 
-    system("./bin/patch/#{dist}-#{arch} #{release_dir}") || fail("Failed to patch #{release_dir}")
+    unless options[:no_patch]
+      system("./bin/patch/#{dist}-#{arch} #{release_dir}") || fail("Failed to patch #{release_dir}")
+    end
     puts "OK"
   end
 ensure

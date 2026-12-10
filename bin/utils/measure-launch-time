@@ -16,6 +16,8 @@ require 'timeout'
 require 'shellwords'
 require 'time'
 
+$stdout.sync = true
+
 options = {}
 
 usage = Slop::Options.new do |opts|
@@ -706,7 +708,10 @@ Dir.mktmpdir('measure-launch-time') do |dir|
           volume_initialization: initialization_status
         }
       ensure
-        terminate_instance_and_wait(ec2, instance_id) if instance_id
+        if instance_id
+          puts "  terminating: #{instance_id}..."
+          terminate_instance_and_wait(ec2, instance_id)
+        end
       end
     end
 

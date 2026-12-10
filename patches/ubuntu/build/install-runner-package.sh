@@ -16,7 +16,11 @@ source $HELPER_SCRIPTS/install.sh
 # the newest revision for upstream's latest version, and fail the build until
 # the fork publishes that version. Upstream's release helpers skip tags with a
 # suffix like this, so resolve the tag here.
-version=$(get_github_api_json "repos/actions/runner/releases/latest" | jq -r '.tag_name | ltrimstr("v")')
+if [[ -n "${RUNNER_VERSION_OVERRIDE:-}" ]]; then
+    version="${RUNNER_VERSION_OVERRIDE#v}"
+else
+    version=$(get_github_api_json "repos/actions/runner/releases/latest" | jq -r '.tag_name | ltrimstr("v")')
+fi
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Unexpected actions/runner version: ${version}" >&2
     exit 1

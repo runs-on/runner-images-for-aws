@@ -63,4 +63,13 @@ class InstallRunnerPackageTest < Minitest::Test
     refute status.success?
     refute_includes log, "install "
   end
+
+  def test_respects_runner_version_override
+    status, output, log = run_script(%w[v2.337.0-runs-on.4], "RUNNER_VERSION_OVERRIDE" => "v2.337.0")
+
+    assert status.success?, output
+    release = "https://github.com/runs-on/runner/releases/download/v2.337.0-runs-on.4"
+    assert_includes log, "download #{release}/actions-runner-linux-x64-2.337.0.tar.gz\n"
+    assert_includes log, "install /opt/runner-cache/actions-runner-linux-x64-2.337.0.tar.gz\n"
+  end
 end
