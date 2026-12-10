@@ -141,6 +141,42 @@ select_latest_aws_kernel() {
   printf '%s\n' "${releases[@]}" | sort -V | awk 'NF { latest = $0 } END { print latest }'
 }
 
+build_direct_cmdline() {
+  local -a kernel_arguments=("$@")
+  local kernel_cmdline='' argument flags
+
+  for argument in "${kernel_arguments[@]}"; do
+    case "${argument}" in
+      BOOT_IMAGE=*|initrd=*|initrdfail|initrdless_boot_fallback_triggered)
+        ;;
+      ro|rw)
+        # Mount root read-write directly so systemd skips fsck-root on every
+        # runner boot (deduped if GRUB passed both ro and rw).
+        [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+="${kernel_cmdline:+ }rw"
+        ;;
+      rootflags=*)
+        flags="${argument#rootflags=}"
+        [[ ",${flags}," == *,discard,* ]] || flags="${flags},discard"
+        [[ ",${flags}," == *,errors=remount-ro,* ]] || flags="${flags},errors=remount-ro"
+        kernel_cmdline+="${kernel_cmdline:+ }rootflags=${flags}"
+        ;;
+      *)
+        kernel_cmdline+="${kernel_cmdline:+ }${argument}"
+        ;;
+    esac
+  done
+  [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+=" rw"
+  # GRUB's initrd fallback branch (used during the build reboot when
+  # initrdfail=1 strips ext4 orphan_file) omits panic=-1. Restore it so the
+  # direct-UEFI boot still reboots immediately into GRUB on a kernel panic.
+  [[ " ${kernel_cmdline} " == *' panic=-1 '* ]] || kernel_cmdline+=" panic=-1"
+  for argument in "${skip_ps2_arguments[@]}" "${console_arguments[@]}" "${network_arguments[@]}"; do
+    [[ " ${kernel_cmdline} " == *" ${argument} "* ]] || kernel_cmdline+=" ${argument}"
+  done
+  validate_direct_cmdline "${kernel_cmdline}"
+  printf '%s\n' "${kernel_cmdline}"
+}
+
 validate_direct_cmdline() {
   local kernel_cmdline="$1"
 
@@ -282,31 +318,7 @@ main() {
   [[ -n "${fallback_loader}" ]] || fail "no existing GRUB or shim EFI loader found"
 
   read -ra kernel_arguments < /proc/cmdline
-  for argument in "${kernel_arguments[@]}"; do
-    case "${argument}" in
-      BOOT_IMAGE=*|initrd=*|initrdfail|initrdless_boot_fallback_triggered)
-        ;;
-      ro|rw)
-        # Mount root read-write directly so systemd skips fsck-root and
-        # systemd-remount-fs on every runner boot (deduped if GRUB passed both).
-        [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+="${kernel_cmdline:+ }rw"
-        ;;
-      rootflags=*)
-        local flags="${argument#rootflags=}"
-        [[ ",${flags}," == *,discard,* ]] || flags="${flags},discard"
-        [[ ",${flags}," == *,errors=remount-ro,* ]] || flags="${flags},errors=remount-ro"
-        kernel_cmdline+="${kernel_cmdline:+ }rootflags=${flags}"
-        ;;
-      *)
-        kernel_cmdline+="${kernel_cmdline:+ }${argument}"
-        ;;
-    esac
-  done
-  [[ " ${kernel_cmdline} " == *' rw '* ]] || kernel_cmdline+=" rw"
-  for argument in "${skip_ps2_arguments[@]}" "${console_arguments[@]}" "${network_arguments[@]}"; do
-    [[ " ${kernel_cmdline} " == *" ${argument} "* ]] || kernel_cmdline+=" ${argument}"
-  done
-  validate_direct_cmdline "${kernel_cmdline}"
+  kernel_cmdline="$(build_direct_cmdline "${kernel_arguments[@]}")"
 
   install -d -m 0755 "${esp_mount}/EFI/runs-on" "${state_dir}"
   for loader in "${esp_mount}/EFI/ubuntu" "${esp_mount}/EFI/BOOT"; do

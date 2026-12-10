@@ -171,6 +171,31 @@ class DirectUefiTest < Minitest::Test
     assert_includes stderr, "still refers to an initrd"
   end
 
+  def test_build_direct_cmdline_restores_panic_reboot_and_dedupes_rw
+    args = %w[
+      BOOT_IMAGE=/vmlinuz-7.0.0-1018-aws
+      root=PARTUUID=a4ab7458-b04e-401a-ad4a-c1a1d5b613e3
+      ro
+      console=ttyS0
+      rootflags=nobarrier,data=writeback,journal_async_commit,commit=30
+      rw
+      initrdfail
+    ]
+    stdout, stderr, status = run_function("build_direct_cmdline #{args.map { |a| Shellwords.escape(a) }.join(' ')}")
+    assert status.success?, stderr
+
+    tokens = stdout.strip.split
+    assert_includes tokens, "panic=-1"
+    assert_equal 1, tokens.count("rw")
+    refute_includes tokens, "ro"
+    refute_includes tokens, "initrdfail"
+    refute tokens.any? { |t| t.start_with?("BOOT_IMAGE=") }
+    assert_includes tokens, "rootflags=nobarrier,data=writeback,journal_async_commit,commit=30,discard,errors=remount-ro"
+    %w[i8042.nokbd i8042.noaux i8042.nopnp quiet net.ifnames=0].each do |flag|
+      assert_includes tokens, flag
+    end
+  end
+
   def test_exact_label_parser_handles_verbose_output
     output = <<~EFI
       BootCurrent: 0004

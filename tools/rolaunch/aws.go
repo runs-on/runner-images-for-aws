@@ -357,7 +357,10 @@ func (s *awsState) s3ClientEntryFor(ctx context.Context, cfg config, region stri
 		awsCfg.Retryer = func() aws.Retryer {
 			return retry.AddWithMaxAttempts(retry.NewStandard(), 1)
 		}
-		resolver := newQuickRetryResolverWithDiscovery(dnsQueryTimeout, dnsQuickRetryWindow, defaultUpstreamNameservers)
+		fullMode := cfg.isFullMode()
+		resolver := newQuickRetryResolverWithDiscovery(dnsQueryTimeout, dnsQuickRetryWindow, func() []string {
+			return upstreamNameserversForMode(fullMode, resolvedUpstreamConfig, defaultNetworkdLinksPath)
+		})
 		entry.creds = awsCfg.Credentials
 		entry.client = s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 			o.HTTPClient = awshttp.NewBuildableClient().WithDialerOptions(func(d *net.Dialer) {

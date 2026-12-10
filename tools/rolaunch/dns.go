@@ -89,11 +89,14 @@ func networkdLinkNameservers(dir string) []string {
 	return servers
 }
 
-func defaultUpstreamNameservers() []string {
-	if servers := upstreamNameservers(resolvedUpstreamConfig); len(servers) > 0 {
+func upstreamNameserversForMode(fullMode bool, resolvedPath, networkdLinksDir string) []string {
+	if servers := upstreamNameservers(resolvedPath); len(servers) > 0 {
 		return servers
 	}
-	return networkdLinkNameservers(defaultNetworkdLinksPath)
+	if !fullMode {
+		return nil
+	}
+	return networkdLinkNameservers(networkdLinksDir)
 }
 
 // newQuickRetryResolver returns a Go resolver whose queries wait at most

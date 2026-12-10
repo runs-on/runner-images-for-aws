@@ -225,6 +225,14 @@ func TestNetworkdLinkNameserversReadsLinkDNS(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("got %v, want %v", got, want)
 	}
+
+	missingResolved := filepath.Join(t.TempDir(), "missing-resolv.conf")
+	if got := upstreamNameserversForMode(false, missingResolved, dir); got != nil {
+		t.Fatalf("minimal mode must keep pinned resolv.conf instead of networkd fallback, got %v", got)
+	}
+	if got := upstreamNameserversForMode(true, missingResolved, dir); len(got) != 2 || got[0] != want[0] {
+		t.Fatalf("full mode should fall back to networkd link DNS, got %v", got)
+	}
 }
 
 func TestCapDeadline(t *testing.T) {

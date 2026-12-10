@@ -17,7 +17,6 @@ systemctl start rolaunch.service
 systemctl is-active --quiet rolaunch.service
 
 # Descendant package provisioning may restore distro enablement defaults.
-systemctl set-default multi-user.target
 systemctl disable netavark-dhcp-proxy.service udisks2.service
 systemctl enable netavark-dhcp-proxy.socket
 rm -f \

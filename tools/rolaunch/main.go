@@ -321,6 +321,8 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 		recorder.add("rolaunch.userdata-skipped")
 		log.Printf("userdata already processed for instance %s, skipping", identity.InstanceID)
 		recorder.add("rolaunch.done")
+		persistTimingMilestones(recorder, cfg.timingsPath)
+		runRunnerPrefetch(ctx, recorder, 0, ops.prefetchRunner)
 		return nil
 	}
 
@@ -404,8 +406,9 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 			return err
 		}
 		log.Printf("empty or unavailable userdata, nothing to execute")
-		runRunnerPrefetch(ctx, recorder, 0, ops.prefetchRunner)
 		recorder.add("rolaunch.done")
+		persistTimingMilestones(recorder, cfg.timingsPath)
+		runRunnerPrefetch(ctx, recorder, 0, ops.prefetchRunner)
 		return nil
 	}
 
@@ -432,14 +435,14 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 	if err := ops.markDone(cfg.doneMarker, identity.InstanceID); err != nil {
 		return err
 	}
-	// Persist milestones before prefetching the runner directory so the agent
-	// immediately observes userdata-finished while runner files warm in the
-	// background without contending with boot or agent startup.
-	persistTimingMilestones(recorder, cfg.timingsPath)
-	runRunnerPrefetch(ctx, recorder, ops.runnerPrefetchDelay, ops.prefetchRunner)
 
 	log.Printf("userdata processed successfully")
 	recorder.add("rolaunch.done")
+	// Persist launch milestones before warming the runner directory so
+	// rolaunch.done reflects true launch completion and the agent immediately
+	// observes it while runner files warm without contending with startup.
+	persistTimingMilestones(recorder, cfg.timingsPath)
+	runRunnerPrefetch(ctx, recorder, ops.runnerPrefetchDelay, ops.prefetchRunner)
 	return nil
 }
 

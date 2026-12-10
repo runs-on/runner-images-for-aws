@@ -623,38 +623,119 @@ class UbuntuTemplateTest < Minitest::Test
   end
 
   def test_ubuntu26_full_skips_upx_for_rolaunch
-    patch_lib = File.read(PATCH_LIB)
-    fn = patch_lib[/build_rolaunch\(\) \{.*?\n\}/m]
+    require "open3"
+    require "shellwords"
+    require "tmpdir"
 
-    refute_nil fn
-    assert_includes fn, "ubuntu26-full-*)"
-    assert_operator fn.index("ubuntu26-full-*)"), :<, fn.index('upx -f -1 "$rolaunch_bin"')
+    Dir.mktmpdir("rolaunch-upx") do |dir|
+      fake_bin = File.join(dir, "bin")
+      Dir.mkdir(fake_bin)
+      upx_log = File.join(dir, "upx.log")
+      File.write(File.join(fake_bin, "mise"), <<~SH)
+        #!/usr/bin/env bash
+        set -euo pipefail
+        while [[ $# -gt 0 && "$1" != "-o" ]]; do shift; done
+        printf 'binary' > "$2"
+      SH
+      File.write(File.join(fake_bin, "upx"), <<~SH)
+        #!/usr/bin/env bash
+        echo "$@" >> #{Shellwords.escape(upx_log)}
+      SH
+      File.chmod(0o755, File.join(fake_bin, "mise"), File.join(fake_bin, "upx"))
+
+      run_build = lambda do |image_id|
+        dest = File.join(dir, "#{image_id}-rolaunch")
+        script = <<~SH
+          set -euo pipefail
+          source #{Shellwords.escape(PATCH_LIB)}
+          dist_dir=#{Shellwords.escape(File.join(dir, "dist"))}
+          rolaunch_bin="${dist_dir}/rolaunch"
+          goarch=amd64
+          IMAGE_ID=#{Shellwords.escape(image_id)}
+          build_rolaunch #{Shellwords.escape(dest)}
+        SH
+        stdout, stderr, status = Open3.capture3(
+          { "PATH" => "#{fake_bin}:#{ENV.fetch("PATH")}" },
+          "bash", "-c", script,
+          chdir: File.expand_path("..", __dir__)
+        )
+        assert status.success?, "build_rolaunch(#{image_id}) failed: #{stdout} #{stderr}"
+        assert_equal "binary", File.read(dest)
+      end
+
+      run_build.call("ubuntu26-full-x64")
+      run_build.call("ubuntu26-full-arm64")
+      refute_path_exists upx_log, "ubuntu26-full-* must not run upx on rolaunch"
+
+      run_build.call("ubuntu26-minimal-x64")
+      assert_path_exists upx_log, "non-full images should still compress rolaunch with upx"
+    end
   end
 
   def test_ubuntu26_full_strips_ext4_orphan_file_during_build_reboot
+    require "open3"
+
     runner_user = File.read(RUNNER_USER_SCRIPT)
     after_reboot = File.read(AFTER_REBOOT_SCRIPT)
 
-    assert_includes runner_user, "99runs-on-strip-orphan"
-    assert_includes runner_user, 'tune2fs -O ^orphan_file "$dev"'
-    assert_includes runner_user, "grub-editenv /boot/grub/grubenv set initrdfail=1"
-    assert_includes after_reboot, "rm -rf /usr/lib/dracut/modules.d/99runs-on-strip-orphan /etc/dracut.conf.d/99-runs-on-strip-orphan.conf"
-    assert_includes after_reboot, "ext4 orphan_file was not stripped during build reboot"
+    hook_block = runner_user[/^if \[ -d \/usr\/lib\/dracut\/modules\.d \].*^fi(?:\n|\z)/m]
+    refute_nil hook_block
+
+    module_setup = hook_block[/cat > "\$\{moddir\}\/module-setup\.sh" <<'EOF'\n(.*?)\nEOF\n/m, 1]
+    strip_script = hook_block[/cat > "\$\{moddir\}\/strip-orphan\.sh" <<'EOF'\n(.*?)\nEOF\n/m, 1]
+    refute_nil module_setup
+    refute_nil strip_script
+
+    _, stderr, status = Open3.capture3("bash", "-n", stdin_data: module_setup)
+    assert status.success?, "module-setup.sh syntax error: #{stderr}"
+    _, stderr, status = Open3.capture3("sh", "-n", stdin_data: strip_script)
+    assert status.success?, "strip-orphan.sh syntax error: #{stderr}"
+
+    assert_includes module_setup, "inst_multiple tune2fs e2fsck blkid"
+    assert_includes module_setup, 'inst_hook pre-mount 99 "$moddir/strip-orphan.sh"'
+    assert_includes strip_script, 'e2fsck -fp "$dev"'
+    assert_includes strip_script, 'tune2fs -O ^orphan_file "$dev"'
+    assert_operator strip_script.index('e2fsck -fp "$dev"'), :<, strip_script.index('tune2fs -O ^orphan_file "$dev"')
+
+    assert_includes hook_block, 'add_dracutmodules+=" runs-on-strip-orphan "'
+    assert_includes hook_block, "update-initramfs -u -k all"
+    assert_includes hook_block, "grub-editenv /boot/grub/grubenv set initrdfail=1"
+    assert_operator hook_block.index('add_dracutmodules+=" runs-on-strip-orphan "'), :<, hook_block.index("update-initramfs -u -k all")
+    assert_operator hook_block.index("update-initramfs -u -k all"), :<, hook_block.index("grub-editenv /boot/grub/grubenv set initrdfail=1")
+
+    cleanup_block = after_reboot[/^if \[ -d \/usr\/lib\/dracut\/modules\.d\/99runs-on-strip-orphan \].*?^fi\n/m]
+    refute_nil cleanup_block
+    assert_includes cleanup_block, "rm -rf /usr/lib/dracut/modules.d/99runs-on-strip-orphan /etc/dracut.conf.d/99-runs-on-strip-orphan.conf"
+    assert_includes cleanup_block, "update-initramfs -u -k all"
+    assert_includes cleanup_block, "ext4 orphan_file was not stripped during build reboot"
+    assert_operator cleanup_block.index("rm -rf /usr/lib/dracut/modules.d/99runs-on-strip-orphan"), :<, cleanup_block.index("update-initramfs -u -k all")
   end
 
   def test_ubuntu26_full_fast_boot_systemd_and_rw_root
     full = File.read(FULL_ROLAUNCH_SCRIPT)
+    descendant = File.read(DESCENDANT_ROLAUNCH_SCRIPT)
     direct = File.read(File.expand_path("../patches/ubuntu/files/prepare-direct-uefi.sh", __dir__))
 
     assert_includes full, "systemctl set-default multi-user.target"
-    assert_includes full, "/etc/systemd/system-generators/"
-    assert_includes full, "After=systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service"
+    assert_includes full, "After=local-fs.target systemd-tmpfiles-setup.service systemd-resolved.service"
+    assert_includes full, "After=network-pre.target systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service"
     assert_includes full, "systemd-udev-trigger.service.d/10-prioritize-net.conf"
     assert_includes full, "--subsystem-match=net --action=add --settle"
-    assert_includes full, "systemd-remount-fs.service.d/10-skip-if-rw.conf"
-    assert_includes full, "ConditionPathIsReadWrite=!/"
     assert_includes full, "runs-on-ec2-blacklist.conf"
+    refute_includes full, "remote-fs.target"
+    refute_includes full, "systemd-coredump.socket"
+    refute_includes full, "systemd-remount-fs.service.d"
+    %w[
+      podman-system-generator
+      sshd-socket-generator
+      systemd-cryptsetup-generator
+      systemd-rc-local-generator
+      systemd-ssh-generator
+    ].each do |generator|
+      refute_includes full, generator, "descendant-usable generator #{generator} must remain unmasked"
+    end
+    refute_includes descendant, "set-default"
     assert_includes direct, "errors=remount-ro"
-    assert_includes direct, 'kernel_cmdline+="${kernel_cmdline:+ }rw"'
+    assert_includes direct, 'panic=-1'
   end
 end

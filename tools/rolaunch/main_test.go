@@ -498,8 +498,9 @@ func TestRunRecordsRunnerPrefetchCompletionTime(t *testing.T) {
 					t.Fatalf("runWithOps returned error: %v", err)
 				}
 				steps := mustLoadSteps(t, cfg.timingsPath)
-				assertStepsPresent(t, steps, []string{"rolaunch.userdata-finished", "rolaunch.runner-prefetched"})
-				assertStepBefore(t, steps, "rolaunch.userdata-finished", "rolaunch.runner-prefetched")
+				assertStepsPresent(t, steps, []string{"rolaunch.userdata-finished", "rolaunch.done", "rolaunch.runner-prefetched"})
+				assertStepBefore(t, steps, "rolaunch.userdata-finished", "rolaunch.done")
+				assertStepBefore(t, steps, "rolaunch.done", "rolaunch.runner-prefetched")
 				for _, step := range steps {
 					if step.Name == "rolaunch.runner-prefetched" && !step.Time.Equal(completedAt) {
 						t.Errorf("runner prefetch milestone is %s late", step.Time.Sub(completedAt))
@@ -514,6 +515,29 @@ func TestRunRecordsRunnerPrefetchCompletionTime(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRunPrefetchesRunnerFilesWhenMarkerAlreadyMatches(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig(t.TempDir())
+	ops := testLauncherOps()
+	prefetched := make(chan struct{})
+	ops.markerMatchesInstance = func(string, string) (bool, error) {
+		return true, nil
+	}
+	ops.prefetchRunner = func(context.Context) (int64, error) {
+		close(prefetched)
+		return 1 << 20, nil
+	}
+
+	if err := runWithOps(context.Background(), cfg, ops); err != nil {
+		t.Fatalf("runWithOps returned error: %v", err)
+	}
+	waitForSignal(t, prefetched, "runner prefetch on stop/start boot")
+	steps := mustLoadSteps(t, cfg.timingsPath)
+	assertStepsPresent(t, steps, []string{"rolaunch.userdata-skipped", "rolaunch.done", "rolaunch.runner-prefetched"})
+	assertStepBefore(t, steps, "rolaunch.done", "rolaunch.runner-prefetched")
 }
 
 func TestTimingRecorderSaveWritesNewFile(t *testing.T) {

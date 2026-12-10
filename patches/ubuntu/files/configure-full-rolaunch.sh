@@ -44,11 +44,11 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y linux-aws
 
 install -D -m 0755 "${ROLAUNCH_SOURCE}" /usr/bin/rolaunch
 
-# rolaunch starts as soon as the local filesystems are mounted (runs-on-syn-reroll
-# still orders itself before rolaunch.service so outbound HTTPS connections wait
-# for the SYN re-roll rules). Starting here overlaps rolaunch initialization,
-# TLS cert loading, and root-resize checks with networkd DHCP instead of waiting
-# for systemd-tmpfiles-setup or systemd-resolved.
+# rolaunch starts once the local filesystems are mounted and the resolver is
+# up, not after basic.target: growing the root to its volume takes 0.3 to
+# 0.5 s, the user data waits for it, and started here it runs while the
+# network comes up. (It cannot start earlier: runs-on-syn-reroll.service is
+# ordered before it.)
 # The user data is therefore no longer ordered after basic.target. That of a
 # RunsOn stack (v2.12 and later) only writes and starts the agent's unit,
 # which has default dependencies and waits for basic.target itself.
@@ -61,7 +61,7 @@ cat > /etc/systemd/system/rolaunch.service <<'EOF'
 Description=ROLaunch
 DefaultDependencies=no
 Wants=systemd-networkd.service systemd-resolved.service
-After=local-fs.target
+After=local-fs.target systemd-tmpfiles-setup.service systemd-resolved.service
 Conflicts=shutdown.target
 Before=shutdown.target
 FailureAction=poweroff
@@ -209,8 +209,9 @@ rm -f \
 systemctl set-default multi-user.target
 
 # Mask unused systemd generators so PID 1 and daemon-reload (triggered by
-# user-data's `systemctl enable --now runs-on-bootstrap.service`) only invoke
-# the three generators actually used on a full runner (fstab, getty, postgresql).
+# user-data's `systemctl enable --now runs-on-bootstrap.service`) skip
+# cloud-init, netplan, VMware/LXD, and TPM/verity/hibernate probes while
+# keeping fstab, getty, postgresql, crypttab, rc.local, Quadlet, and ssh.
 install -d -m 0755 /etc/systemd/system-generators
 for generator in \
   cloud-init-generator \
@@ -219,19 +220,14 @@ for generator in \
   netplan \
   nfsroot-generator \
   open-vm-tools-apparmor-generator \
-  podman-system-generator \
   rpc-pipefs-generator \
-  sshd-socket-generator \
-  systemd-cryptsetup-generator \
   systemd-debug-generator \
   systemd-factory-reset-generator \
   systemd-gpt-auto-generator \
   systemd-hibernate-resume-generator \
   systemd-import-generator \
   systemd-integritysetup-generator \
-  systemd-rc-local-generator \
   systemd-run-generator \
-  systemd-ssh-generator \
   systemd-system-update-generator \
   systemd-sysv-generator \
   systemd-tpm2-generator \
@@ -240,14 +236,14 @@ for generator in \
 done
 
 # Disable unused boot-time services, sockets, and timers that add CPU/IO
-# contention during runner startup without affecting the full runner contract.
+# contention during runner startup without affecting the full runner contract
+# or descendant remote-fs/EFS mounts.
 systemctl disable \
   networkd-dispatcher.service \
   virtlockd.service virtlockd.socket virtlockd-admin.socket \
   virtlogd.service virtlogd.socket virtlogd-admin.socket \
   sysstat.service sysstat-collect.timer sysstat-rotate.timer sysstat-summary.timer \
   rpcbind.service rpcbind.socket \
-  nfs-client.target remote-fs.target \
   acpid.service acpid.socket acpid.path \
   blk-availability.service open-iscsi.service iscsid.socket \
   dm-event.socket lvm2-lvmpolld.socket \
@@ -276,7 +272,6 @@ systemctl mask \
   systemd-ask-password-console.path \
   systemd-ask-password-wall.path \
   systemd-ask-password.socket \
-  systemd-coredump.socket \
   systemd-creds.socket \
   systemd-factory-reset.socket \
   systemd-importd.socket \
@@ -298,12 +293,12 @@ systemctl mask \
   systemd-pcrlock.socket \
   2>/dev/null || true
 
-# Start systemd-networkd in parallel with systemd-udevd (once ena is loaded by
-# systemd-modules-load) instead of serializing networkd's ~130-190 ms startup
-# behind udevd's ~115-170 ms startup.
+# Start systemd-networkd in parallel with systemd-udevd (keeping
+# network-pre.target for runs-on-syn-reroll and descendant firewalls) instead
+# of serializing networkd's ~130-190 ms startup behind udevd's ~115-170 ms.
 cp /usr/lib/systemd/system/systemd-networkd.service /etc/systemd/system/systemd-networkd.service
-sed -i 's/^After=.*/After=systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service/' /etc/systemd/system/systemd-networkd.service
-grep -qxF 'After=systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service' /etc/systemd/system/systemd-networkd.service
+sed -i 's/^After=.*/After=network-pre.target systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service/' /etc/systemd/system/systemd-networkd.service
+grep -qxF 'After=network-pre.target systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service' /etc/systemd/system/systemd-networkd.service
 
 # Trigger and settle net devices first so eth0 is initialized in <5 ms instead
 # of queuing behind 100+ coldplug uevents, then trigger all remaining devices.
@@ -316,14 +311,6 @@ After=systemd-udevd.service
 ExecStart=
 ExecStart=-udevadm trigger --type=devices --subsystem-match=net --action=add --settle
 ExecStart=-udevadm trigger --type=all --action=add --subsystem-nomatch=net --prioritized-subsystem=module,block,tpmrm,tty,input
-EOF
-
-# Skip systemd-remount-fs when the kernel already mounted / read-write with the
-# matching rootflags; rescue boots passing ro still run remount-fs normally.
-install -d -m 0755 /etc/systemd/system/systemd-remount-fs.service.d
-cat > /etc/systemd/system/systemd-remount-fs.service.d/10-skip-if-rw.conf <<'EOF'
-[Unit]
-ConditionPathIsReadWrite=!/
 EOF
 
 # Scope 99-readahead.rules to whole block disks so udev coldplug does not fire
@@ -380,7 +367,7 @@ grep -qxF 'Storage=volatile' /etc/systemd/journald.conf || echo 'Storage=volatil
 # waits 333 ms for each of three serial-console replies that never come, and
 # net.ifnames=0 keeps the network card eth0 (no rename before DHCP). Mount / rw
 # directly and include fstab's discard,errors=remount-ro in rootflags so
-# systemd-fsck-root and systemd-remount-fs are skipped cleanly.
+# systemd-fsck-root is skipped cleanly.
 install -d -m 0755 /etc/default/grub.d
 cat > /etc/default/grub.d/95-runs-on-console.cfg <<'EOF'
 GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT quiet net.ifnames=0 systemd.tty.term.console=linux systemd.tty.rows.console=24 systemd.tty.columns.console=80 rw"
@@ -429,7 +416,7 @@ rm -rf /var/lib/rolaunch/prefetched
 
 systemctl daemon-reload
 systemctl enable rolaunch.service
-systemd-analyze verify rolaunch.service systemd-networkd.service systemd-udev-trigger.service systemd-remount-fs.service
+systemd-analyze verify rolaunch.service systemd-networkd.service systemd-udev-trigger.service
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*
