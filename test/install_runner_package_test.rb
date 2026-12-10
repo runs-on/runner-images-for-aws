@@ -29,7 +29,13 @@ class InstallRunnerPackageTest < Minitest::Test
     Dir.mktmpdir do |dir|
       File.write("#{dir}/install.sh", HELPERS)
       File.write("#{dir}/releases.json", fork_tags.map { |tag| { tag_name: tag } }.to_json)
-      env = { "HELPER_SCRIPTS" => dir, "FORK_RELEASES" => "#{dir}/releases.json", "LOG" => "#{dir}/log" }.merge(extra_env)
+      env = {
+        "HELPER_SCRIPTS" => dir,
+        "FORK_RELEASES" => "#{dir}/releases.json",
+        "LOG" => "#{dir}/log",
+        # An override exported for a local build must not leak into these tests.
+        "RUNNER_VERSION_OVERRIDE" => nil
+      }.merge(extra_env)
       output, status = Open3.capture2e(env, "bash", SCRIPT)
       log = File.exist?("#{dir}/log") ? File.read("#{dir}/log") : ""
       [status, output, log]

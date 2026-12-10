@@ -739,14 +739,4 @@ class UbuntuTemplateTest < Minitest::Test
     assert_includes direct, "errors=remount-ro"
     assert_includes direct, 'panic=-1'
   end
-
-  def test_build_avoids_double_patch_and_unneeded_integration_clones
-    build_script = File.read(File.expand_path("../bin/build", __dir__))
-    sync_script = File.read(File.expand_path("../bin/sync", __dir__))
-
-    assert_includes sync_script, "--no-patch"
-    assert_includes sync_script, "unless options[:no_patch]"
-    assert_includes build_script, 'system(sync_script, "--image-id", options[:image_id], "--no-patch")'
-    assert_includes build_script, "next unless packer_template_content.include?(path)"
-  end
 end

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
-# Shared base systemd unit finalization across minimal and full runner images
-# (timers, apt/unattended-upgrades, snap, motd). Ubuntu 26 full-image rolaunch
-# unit policy lives in configure-full-rolaunch.sh.
+# Systemd unit finalization for the minimal runner images (timers,
+# apt/unattended-upgrades, snap, motd); only the minimal templates run it.
+# Full images get their base disables from runner-user.sh, and Ubuntu 26
+# full-image rolaunch unit policy lives in configure-full-rolaunch.sh.
 
 set -euo pipefail
 
