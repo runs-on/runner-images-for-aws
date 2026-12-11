@@ -429,6 +429,7 @@ Resources:
 
           ec2 = boto3.client("ec2")
           inspector = boto3.client("inspector2")
+          s3 = boto3.client("s3")
           sns = boto3.client("sns")
 
           def handler(event, _context):
@@ -670,6 +671,7 @@ Resources:
 
           def notify(item):
               update_ami_metadata(item)
+              write_ami_record(item)
               counts = item.get("finding_counts", {})
               subject = f"Inspector AMI scan {item['channel']} {item['image_id']}"
               body = "\n".join([
@@ -699,6 +701,21 @@ Resources:
               if item.get("report_id"):
                   tags.append({"Key": "inspector_last_report_id", "Value": item["report_id"]})
               ec2.create_tags(Resources=[item["ami_id"]], Tags=tags)
+
+          def write_ami_record(item):
+              # The AMI's name beside its reports: a report names the AMI only through the tags of its findings, and a
+              # Windows AMI that lacks no update has none. Outside the report folders, so it is never read as a report.
+              s3.put_object(
+                  Bucket=os.environ["REPORT_BUCKET"],
+                  Key=f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/ami.json",
+                  Body=json.dumps({
+                      "amiId": item["ami_id"],
+                      "amiName": item["ami_name"],
+                      "imageId": item["image_id"],
+                      "channel": item["channel"]
+                  }).encode(),
+                  ContentType="application/json"
+              )
 
           def cleanup(item):
               # Cleanup must be idempotent because both Lambda error handling and Step Functions catch paths can reach it.
