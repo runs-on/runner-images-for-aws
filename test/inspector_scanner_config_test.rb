@@ -63,7 +63,8 @@ class InspectorScannerConfigTest < Minitest::Test
         { "image_id" => "ubuntu24-full-x64", "instance_type" => "m8a.large" },
         { "image_id" => "ubuntu24-full-arm64", "instance_type" => "m8g.large" },
         { "image_id" => "ubuntu26-full-x64", "instance_type" => "m8a.large" },
-        { "image_id" => "ubuntu26-full-arm64", "instance_type" => "m8g.large" }
+        { "image_id" => "ubuntu26-full-arm64", "instance_type" => "m8g.large" },
+        { "image_id" => "windows25-full-x64", "instance_type" => "m8i.xlarge" }
       ],
       InspectorScannerConfig.opted_in_images(config)
     )
