@@ -611,10 +611,11 @@ Resources:
               ).get("coveredResources", [])
 
               for resource in coverage:
+                  # Kept before the scan ends too: a timeout email then says why Inspector has not scanned.
+                  item["scan_status"] = resource.get("scanStatus", {})
                   scanned_at = resource.get("lastScannedAt")
                   if scanned_at and scanned_at >= launched_at:
                       item["scan_complete"] = True
-                      item["scan_status"] = resource.get("scanStatus", {})
                       return item
 
               item["scan_complete"] = False
@@ -622,9 +623,12 @@ Resources:
               return item
 
           def export_report(item):
-              prefix = f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+              # One prefix per scan, kept while the export waits for a report slot, so that its record names it.
+              prefix = item.setdefault("report_key_prefix", f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
               item["report_export_attempts"] = item.get("report_export_attempts", 0) + 1
               item["report_export_wait"] = False
+              item["finding_counts"] = finding_counts(item["instance_id"])
+              write_scan_record(item, prefix)
               try:
                   response = inspector.create_findings_report(
                       filterCriteria={
@@ -647,8 +651,26 @@ Resources:
 
               item["report_id"] = response["reportId"]
               item["report_s3_prefix"] = f"s3://{os.environ['REPORT_BUCKET']}/{prefix}"
-              item["finding_counts"] = finding_counts(item["instance_id"])
               return item
+
+          def write_scan_record(item, prefix):
+              # The scan beside its report folder (<prefix>.json), written before the report exists: the AMI's name,
+              # which a report without findings does not give, and what Inspector said of the instance when the
+              # report was asked for. A report without findings is a clean image only if this record agrees.
+              s3.put_object(
+                  Bucket=os.environ["REPORT_BUCKET"],
+                  Key=f"{prefix}.json",
+                  Body=json.dumps({
+                      "amiId": item["ami_id"],
+                      "amiName": item["ami_name"],
+                      "imageId": item["image_id"],
+                      "channel": item["channel"],
+                      "instanceId": item["instance_id"],
+                      "scanStatus": item.get("scan_status", {}),
+                      "findingCounts": item["finding_counts"]
+                  }).encode(),
+                  ContentType="application/json"
+              )
 
           def poll_report(item):
               item["report_attempts"] = item.get("report_attempts", 0) + 1
@@ -671,7 +693,6 @@ Resources:
 
           def notify(item):
               update_ami_metadata(item)
-              write_ami_record(item)
               counts = item.get("finding_counts", {})
               subject = f"Inspector AMI scan {item['channel']} {item['image_id']}"
               body = "\n".join([
@@ -701,21 +722,6 @@ Resources:
               if item.get("report_id"):
                   tags.append({"Key": "inspector_last_report_id", "Value": item["report_id"]})
               ec2.create_tags(Resources=[item["ami_id"]], Tags=tags)
-
-          def write_ami_record(item):
-              # The AMI's name beside its reports: a report names the AMI only through the tags of its findings, and a
-              # Windows AMI that lacks no update has none. Outside the report folders, so it is never read as a report.
-              s3.put_object(
-                  Bucket=os.environ["REPORT_BUCKET"],
-                  Key=f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/ami.json",
-                  Body=json.dumps({
-                      "amiId": item["ami_id"],
-                      "amiName": item["ami_name"],
-                      "imageId": item["image_id"],
-                      "channel": item["channel"]
-                  }).encode(),
-                  ContentType="application/json"
-              )
 
           def cleanup(item):
               # Cleanup must be idempotent because both Lambda error handling and Step Functions catch paths can reach it.

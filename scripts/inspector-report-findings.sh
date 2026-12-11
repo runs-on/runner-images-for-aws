@@ -91,13 +91,14 @@ else
   printf 'AMI: %s\n\n' "$AMI_NAME"
 fi
 
-if ! jq -e '.findings[]? | select(.packageVulnerabilityDetails.vulnerabilityId? | startswith("CVE-"))' "$REPORT_FILE" >/dev/null; then
-  echo "No CVE findings found."
+# A CVE, or on Windows a missing Microsoft update (KB) and the CVEs it fixes.
+if ! jq -e '.findings[]? | select(.packageVulnerabilityDetails.vulnerabilityId? | test("^(CVE-|KB)"))' "$REPORT_FILE" >/dev/null; then
+  echo "No CVE or KB findings found."
   exit 0
 fi
 
 {
-  printf 'Severity\tCVE\tScore\tAffected package(s)\tFix\tExploit\n'
+  printf 'Severity\tFinding\tScore\tAffected package(s)\tFix\tExploit\n'
   jq -r '
     def severity_rank:
       if .severity == "CRITICAL" then 0
@@ -122,7 +123,7 @@ fi
 
     [
       .findings[]?
-      | select(.packageVulnerabilityDetails.vulnerabilityId? | startswith("CVE-"))
+      | select(.packageVulnerabilityDetails.vulnerabilityId? | test("^(CVE-|KB)"))
     ]
     | sort_by(
         severity_rank,
@@ -132,7 +133,10 @@ fi
     | .[]
     | [
         .severity,
-        (.packageVulnerabilityDetails.vulnerabilityId // .title),
+        (.packageVulnerabilityDetails
+          | .vulnerabilityId as $id
+          | [.relatedVulnerabilities[]? | select(startswith("CVE-"))] as $cves
+          | if ($id | startswith("KB")) and ($cves | length) > 0 then $id + " (" + ($cves | join(", ")) + ")" else $id end),
         ((.inspectorScore // "") | tostring),
         package_summary,
         (.fixAvailable // ""),
