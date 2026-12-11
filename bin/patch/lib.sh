@@ -59,6 +59,8 @@ patch_ubuntu() {
   cp patches/ubuntu/build/configure-apt-gzip-indexes.sh "$build_dir/"
   # Wait for the dpkg lock instead of failing when something else holds it.
   cp patches/ubuntu/build/configure-apt-lock-timeout.sh "$build_dir/"
+  # Skip the translations and command-not-found indexes on apt-get update.
+  cp patches/ubuntu/build/configure-apt-skip-indexes.sh "$build_dir/"
 
   # AWS uses direct Ubuntu sources, without Azure's mirror-list file.
   gnu_sed -i "/^echo 'APT mirrors'$/d; /^cat \/etc\/apt\/apt-mirrors.txt$/d" "$build_dir/configure-apt.sh"
