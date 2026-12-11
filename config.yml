@@ -420,6 +420,7 @@ images:
   
   # Windows25
   - id: windows25-full-x64
+    inspect: true
     instance_type: m8i.xlarge
     volume_size: 100
     source_ami_name: Windows_Server-2025-English-Full-Base-*

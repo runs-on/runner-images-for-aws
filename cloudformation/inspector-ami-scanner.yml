@@ -679,6 +679,7 @@ Resources:
                   f"Image ID: {item['image_id']}",
                   f"Scan complete: {item.get('scan_complete', False)}",
                   f"Timed out: {item.get('scan_timed_out', False)}",
+                  f"Scan status: {json.dumps(item.get('scan_status', {}), sort_keys=True)}",
                   f"Report status: {item.get('report_status', 'not checked')}",
                   f"Report: {item.get('report_s3_prefix', 'not exported')}",
                   f"Report error: {item.get('report_error_message', 'n/a')}",
