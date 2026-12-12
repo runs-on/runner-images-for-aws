@@ -55,7 +55,8 @@ Describe "Apt acquire configuration" {
     }
 
     It "apt-get update skips translations, AppStream and command-not-found indexes" {
-        (Get-CommandResult "apt-config dump Acquire::Languages").Output | Should -Match 'Acquire::Languages "none";'
+        # apt stores Acquire::Languages as a list: the dump prints `Acquire::Languages "";` then `Acquire::Languages:: "none";`.
+        (Get-CommandResult "apt-config dump Acquire::Languages").Output | Should -Match 'Acquire::Languages:: "none";'
         (Get-CommandResult "apt-config dump Acquire::IndexTargets::deb::DEP-11::DefaultEnabled").Output | Should -BeExactly 'Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";'
         (Get-CommandResult "apt-config dump Acquire::IndexTargets::deb::CNF::DefaultEnabled").Output | Should -BeExactly 'Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";'
     }
