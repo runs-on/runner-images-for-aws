@@ -54,6 +54,12 @@ Describe "Apt acquire configuration" {
         (Get-CommandResult "apt-config dump DPkg::Lock::Timeout").Output | Should -BeExactly 'DPkg::Lock::Timeout "120";'
     }
 
+    It "apt-get update skips translations, AppStream and command-not-found indexes" {
+        (Get-CommandResult "apt-config dump Acquire::Languages").Output | Should -Match 'Acquire::Languages "none";'
+        (Get-CommandResult "apt-config dump Acquire::IndexTargets::deb::DEP-11::DefaultEnabled").Output | Should -BeExactly 'Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";'
+        (Get-CommandResult "apt-config dump Acquire::IndexTargets::deb::CNF::DefaultEnabled").Output | Should -BeExactly 'Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";'
+    }
+
     It "Apt sources use the official Ubuntu archive directly" {
         $sourcesFile = if (Test-IsUbuntu22) { "/etc/apt/sources.list" } else { "/etc/apt/sources.list.d/ubuntu.sources" }
         $aptSources = Get-Content $sourcesFile -Raw

@@ -330,6 +330,7 @@ build {
       "ro-run-script-in-target ${var.installer_script_folder}/configure-dpkg-eatmydata.sh",
       "ro-run-script-in-target ${var.installer_script_folder}/configure-apt-gzip-indexes.sh",
       "ro-run-script-in-target ${var.installer_script_folder}/configure-apt-lock-timeout.sh",
+      "ro-run-script-in-target ${var.installer_script_folder}/configure-apt-skip-indexes.sh",
       "ro-run-script-in-target ${var.installer_script_folder}/configure-limits.sh"
     ]
   }

@@ -350,6 +350,10 @@ jobs:
         run: env | sort
       - name: Ensure apt-get update is working
         run: sudo apt-get update
+      - name: Ensure apt-get update skips translations, AppStream and command-not-found indexes
+        run: |
+          skipped=$(sudo find /var/lib/apt/lists -maxdepth 1 \( -name '*_i18n_Translation-*' -o -name '*_dep11_*' -o -name '*_cnf_Commands-*' \))
+          test -z "$skipped" || { echo "$skipped"; exit 1; }
       - name: Ensure PackageKit APT hook is absent
         run: test ! -e /etc/apt/apt.conf.d/20packagekit
       - name: Ensure code can be checked out
