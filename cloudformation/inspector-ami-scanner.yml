@@ -429,6 +429,7 @@ Resources:
 
           ec2 = boto3.client("ec2")
           inspector = boto3.client("inspector2")
+          s3 = boto3.client("s3")
           sns = boto3.client("sns")
 
           def handler(event, _context):
@@ -610,10 +611,11 @@ Resources:
               ).get("coveredResources", [])
 
               for resource in coverage:
+                  # Kept before the scan ends too: a timeout email then says why Inspector has not scanned.
+                  item["scan_status"] = resource.get("scanStatus", {})
                   scanned_at = resource.get("lastScannedAt")
                   if scanned_at and scanned_at >= launched_at:
                       item["scan_complete"] = True
-                      item["scan_status"] = resource.get("scanStatus", {})
                       return item
 
               item["scan_complete"] = False
@@ -621,9 +623,12 @@ Resources:
               return item
 
           def export_report(item):
-              prefix = f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+              # One prefix per scan, kept while the export waits for a report slot, so that its record names it.
+              prefix = item.setdefault("report_key_prefix", f"inspector/{item['image_id']}/{item['channel']}/{item['ami_id']}/{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
               item["report_export_attempts"] = item.get("report_export_attempts", 0) + 1
               item["report_export_wait"] = False
+              item["finding_counts"] = finding_counts(item["instance_id"])
+              write_scan_record(item, prefix)
               try:
                   response = inspector.create_findings_report(
                       filterCriteria={
@@ -646,8 +651,26 @@ Resources:
 
               item["report_id"] = response["reportId"]
               item["report_s3_prefix"] = f"s3://{os.environ['REPORT_BUCKET']}/{prefix}"
-              item["finding_counts"] = finding_counts(item["instance_id"])
               return item
+
+          def write_scan_record(item, prefix):
+              # The scan beside its report folder (<prefix>.json), written before the report exists: the AMI's name,
+              # which a report without findings does not give, and what Inspector said of the instance when the
+              # report was asked for. A report without findings is a clean image only if this record agrees.
+              s3.put_object(
+                  Bucket=os.environ["REPORT_BUCKET"],
+                  Key=f"{prefix}.json",
+                  Body=json.dumps({
+                      "amiId": item["ami_id"],
+                      "amiName": item["ami_name"],
+                      "imageId": item["image_id"],
+                      "channel": item["channel"],
+                      "instanceId": item["instance_id"],
+                      "scanStatus": item.get("scan_status", {}),
+                      "findingCounts": item["finding_counts"]
+                  }).encode(),
+                  ContentType="application/json"
+              )
 
           def poll_report(item):
               item["report_attempts"] = item.get("report_attempts", 0) + 1
@@ -679,6 +702,7 @@ Resources:
                   f"Image ID: {item['image_id']}",
                   f"Scan complete: {item.get('scan_complete', False)}",
                   f"Timed out: {item.get('scan_timed_out', False)}",
+                  f"Scan status: {json.dumps(item.get('scan_status', {}), sort_keys=True)}",
                   f"Report status: {item.get('report_status', 'not checked')}",
                   f"Report: {item.get('report_s3_prefix', 'not exported')}",
                   f"Report error: {item.get('report_error_message', 'n/a')}",
