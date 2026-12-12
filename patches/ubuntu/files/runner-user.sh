@@ -165,3 +165,48 @@ rm -rf /var/cache/snapd/ /root/snap
 
 # make sure runner user owns everything in their home directory
 chown -R runner:runner /home/runner
+
+# Ubuntu 26's cloud image creates an ext4 orphan_file (~155 blocks) that the
+# kernel reads block-by-block on every root mount (~60-90 ms per boot). Strip
+# it offline during the build's upcoming reboot via a temporary dracut
+# pre-mount hook, which after-reboot.sh removes once the feature is gone.
+root_dev="$(findmnt -n -o SOURCE / || true)"
+if [ -d /usr/lib/dracut/modules.d ] && [ -b "${root_dev}" ] && dumpe2fs -h "${root_dev}" 2>/dev/null | grep -q 'orphan_file'; then
+  moddir="/usr/lib/dracut/modules.d/99runs-on-strip-orphan"
+  mkdir -p "${moddir}" /etc/dracut.conf.d
+  cat > "${moddir}/module-setup.sh" <<'EOF'
+#!/bin/bash
+check() { return 0; }
+depends() { return 0; }
+install() {
+  inst_multiple tune2fs e2fsck blkid
+  inst_hook pre-mount 99 "$moddir/strip-orphan.sh"
+}
+EOF
+  chmod 0755 "${moddir}/module-setup.sh"
+  cat > "${moddir}/strip-orphan.sh" <<'EOF'
+#!/bin/sh
+dev=""
+if [ -n "${root:-}" ]; then
+  cand="${root#block:}"
+  [ -b "$cand" ] && dev="$cand"
+fi
+if [ -z "$dev" ]; then
+  for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+      root=PARTUUID=*)
+        dev="$(blkid -t "PARTUUID=${arg#root=PARTUUID=}" -o device 2>/dev/null | head -n1)"
+        ;;
+    esac
+  done
+fi
+if [ -n "$dev" ] && [ -b "$dev" ] && command -v tune2fs >/dev/null 2>&1; then
+  e2fsck -fp "$dev" >/dev/null 2>&1 || true
+  tune2fs -O ^orphan_file "$dev" >/dev/null 2>&1 || true
+fi
+EOF
+  chmod 0755 "${moddir}/strip-orphan.sh"
+  printf 'add_dracutmodules+=" runs-on-strip-orphan "\n' > /etc/dracut.conf.d/99-runs-on-strip-orphan.conf
+  update-initramfs -u -k all
+  grub-editenv /boot/grub/grubenv set initrdfail=1
+fi

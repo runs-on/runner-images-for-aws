@@ -205,6 +205,125 @@ rm -f \
   /usr/lib/systemd/system/sysinit.target.wants/systemd-binfmt.service \
   /usr/lib/systemd/system/sysinit.target.wants/ldconfig.service
 
+# Default to multi-user.target on headless runners instead of graphical.target.
+systemctl set-default multi-user.target
+
+# Mask unused systemd generators so PID 1 and daemon-reload (triggered by
+# user-data's `systemctl enable --now runs-on-bootstrap.service`) skip
+# cloud-init, netplan, VMware/LXD, and TPM/verity/hibernate probes while
+# keeping fstab, getty, postgresql, crypttab, rc.local, Quadlet, and ssh.
+install -d -m 0755 /etc/systemd/system-generators
+for generator in \
+  cloud-init-generator \
+  friendly-recovery \
+  lxd-agent-generator \
+  netplan \
+  nfsroot-generator \
+  open-vm-tools-apparmor-generator \
+  rpc-pipefs-generator \
+  systemd-debug-generator \
+  systemd-factory-reset-generator \
+  systemd-gpt-auto-generator \
+  systemd-hibernate-resume-generator \
+  systemd-import-generator \
+  systemd-integritysetup-generator \
+  systemd-run-generator \
+  systemd-system-update-generator \
+  systemd-sysv-generator \
+  systemd-tpm2-generator \
+  systemd-veritysetup-generator; do
+  ln -sfn /dev/null "/etc/systemd/system-generators/${generator}"
+done
+
+# Disable unused boot-time services, sockets, and timers that add CPU/IO
+# contention during runner startup without affecting the full runner contract
+# or descendant remote-fs/EFS mounts.
+systemctl disable \
+  networkd-dispatcher.service \
+  virtlockd.service virtlockd.socket virtlockd-admin.socket \
+  virtlogd.service virtlogd.socket virtlogd-admin.socket \
+  sysstat.service sysstat-collect.timer sysstat-rotate.timer sysstat-summary.timer \
+  rpcbind.service rpcbind.socket \
+  acpid.service acpid.socket acpid.path \
+  blk-availability.service open-iscsi.service iscsid.socket \
+  dm-event.socket lvm2-lvmpolld.socket \
+  lxd-installer.socket \
+  apport.service apport-autoreport.path apport-autoreport.timer apport-forward.socket \
+  dmesg.service finalrd.service \
+  pollinate.service open-vm-tools.service secureboot-db.service \
+  ua-reboot-cmds.service ssl-cert.service stunnel.target \
+  sshd-keygen.service uuidd.socket machines.target \
+  netavark-firewalld-reload.service \
+  xfs_scrub_all.timer e2scrub_all.timer fstrim.timer man-db.timer \
+  mdcheck_continue.timer mdcheck_start.timer mdmonitor-oneshot.timer \
+  motd-news.timer logrotate.timer ua-timer.timer \
+  tpm-udev.path \
+  2>/dev/null || true
+
+# Mask static early-boot units that still activate via /usr/lib/systemd/system/*.wants
+# and perform no useful work on ephemeral Nitro runners.
+systemctl mask \
+  systemd-fsck-root.service \
+  systemd-network-generator.service \
+  systemd-pstore.service \
+  modprobe@efi_pstore.service \
+  systemd-udev-load-credentials.service \
+  dracut-shutdown.service \
+  systemd-ask-password-console.path \
+  systemd-ask-password-wall.path \
+  systemd-ask-password.socket \
+  systemd-creds.socket \
+  systemd-factory-reset.socket \
+  systemd-importd.socket \
+  systemd-mute-console.socket \
+  systemd-sysext.socket \
+  systemd-firstboot.service \
+  systemd-hwdb-update.service \
+  systemd-journal-catalog-update.service \
+  systemd-update-done.service \
+  systemd-hibernate-clear.service \
+  systemd-pcrmachine.service \
+  systemd-pcrnvdone.service \
+  systemd-pcrphase-sysinit.service \
+  systemd-pcrphase.service \
+  systemd-pcrproduct.service \
+  systemd-tpm2-setup-early.service \
+  systemd-tpm2-setup.service \
+  systemd-pcrextend.socket \
+  systemd-pcrlock.socket \
+  2>/dev/null || true
+
+# Start systemd-networkd in parallel with systemd-udevd (keeping
+# network-pre.target for runs-on-syn-reroll and descendant firewalls) instead
+# of serializing networkd's ~130-190 ms startup behind udevd's ~115-170 ms.
+cp /usr/lib/systemd/system/systemd-networkd.service /etc/systemd/system/systemd-networkd.service
+sed -i 's/^After=.*/After=network-pre.target systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service/' /etc/systemd/system/systemd-networkd.service
+grep -qxF 'After=network-pre.target systemd-modules-load.service systemd-sysctl.service systemd-sysusers.service' /etc/systemd/system/systemd-networkd.service
+
+# Trigger and settle net devices first so eth0 is initialized in <5 ms instead
+# of queuing behind 100+ coldplug uevents, then trigger all remaining devices.
+install -d -m 0755 /etc/systemd/system/systemd-udev-trigger.service.d
+cat > /etc/systemd/system/systemd-udev-trigger.service.d/10-prioritize-net.conf <<'EOF'
+[Unit]
+After=systemd-udevd.service
+
+[Service]
+ExecStart=
+ExecStart=-udevadm trigger --type=devices --subsystem-match=net --action=add --settle
+ExecStart=-udevadm trigger --type=all --action=add --subsystem-nomatch=net --prioritized-subsystem=module,block,tpmrm,tty,input
+EOF
+
+# Scope 99-readahead.rules to whole block disks so udev coldplug does not fire
+# failing sysfs lookups on partitions and bus drivers (sdei, sdio, sd).
+if [[ -f /etc/udev/rules.d/99-readahead.rules ]]; then
+  cat > /etc/udev/rules.d/99-readahead.rules <<'EOF'
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*|nvme*n*", ATTR{queue/read_ahead_kb}="128"
+EOF
+fi
+
+# Remove dead cloud-init login profile scripts.
+rm -f /etc/profile.d/Z99-cloud-locale-test.sh /etc/profile.d/Z99-cloudinit-warnings.sh
+
 # PID 1 starts no mount unit while its mount monitor is rate limited (five
 # changes a second, which the API mounts of early boot exceed). A mount
 # ordered before local-fs.target then holds sysinit.target, and every unit
@@ -213,6 +332,9 @@ rm -f \
 # boot. grub-initrd-fallback.service clears initrdfail in /boot/grub/grubenv
 # and must wait for /boot itself, or the next GRUB boot loads the initramfs.
 sed -i -E '/[[:space:]]\/boot(\/efi)?[[:space:]]/{/nofail/!s/^(\S+\s+\S+\s+\S+\s+)(\S+)/\1\2,nofail/}' /etc/fstab
+# Skip boot-time fsck passes on ephemeral EBS volumes.
+awk 'BEGIN{OFS="\t"} /^#/ || NF<6 {print; next} {$6="0"; print}' /etc/fstab > /etc/fstab.new
+mv /etc/fstab.new /etc/fstab
 if awk '$1 !~ /^#/ && $2 ~ /^\/boot(\/efi)?$/ && $4 !~ /(^|,)nofail(,|$)/' /etc/fstab | grep -q .; then
   echo "a /boot entry of /etc/fstab is still ordered before local-fs.target" >&2
   exit 1
@@ -243,16 +365,33 @@ grep -qxF 'Storage=volatile' /etc/systemd/journald.conf || echo 'Storage=volatil
 # The same console and network arguments prepare-direct-uefi.sh adds to the
 # direct x64 boot, for arm64 and for the GRUB fallback: systemd 259 otherwise
 # waits 333 ms for each of three serial-console replies that never come, and
-# net.ifnames=0 keeps the network card eth0 (no rename before DHCP).
+# net.ifnames=0 keeps the network card eth0 (no rename before DHCP). Mount / rw
+# directly and include fstab's discard,errors=remount-ro in rootflags so
+# systemd-fsck-root is skipped cleanly.
 install -d -m 0755 /etc/default/grub.d
 cat > /etc/default/grub.d/95-runs-on-console.cfg <<'EOF'
-GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT quiet net.ifnames=0 systemd.tty.term.console=linux systemd.tty.rows.console=24 systemd.tty.columns.console=80"
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT quiet net.ifnames=0 systemd.tty.term.console=linux systemd.tty.rows.console=24 systemd.tty.columns.console=80 rw"
 EOF
+for grub_cfg in /etc/default/grub.d/*.cfg; do
+  if grep -q 'rootflags=' "${grub_cfg}"; then
+    grep -qE "rootflags=[^ \"']*discard" "${grub_cfg}" || sed -i -E "s/(rootflags=[^ \"']+)/\1,discard/g" "${grub_cfg}"
+    grep -qE "rootflags=[^ \"']*errors=remount-ro" "${grub_cfg}" || sed -i -E "s/(rootflags=[^ \"']+)/\1,errors=remount-ro/g" "${grub_cfg}"
+  fi
+done
 
 # Load the NIC driver with systemd-modules-load; udev coldplug only probes it
 # about 1.5 s into userspace.
 install -d -m 0755 /etc/modules-load.d
 printf 'ena\n' > /etc/modules-load.d/ena.conf
+
+# Legacy parallel-port and wireless stacks are unused on EC2 runners.
+install -d -m 0755 /etc/modprobe.d
+cat > /etc/modprobe.d/runs-on-ec2-blacklist.conf <<'EOF'
+blacklist ppdev
+blacklist parport_pc
+blacklist parport
+blacklist cfg80211
+EOF
 
 update-grub
 for variable in \
@@ -273,10 +412,11 @@ rm -f \
   /var/lib/rolaunch/runs-on-user-data.done \
   /var/lib/rolaunch/timings.json \
   /var/lib/rolaunch/user-data.sh
+rm -rf /var/lib/rolaunch/prefetched
 
 systemctl daemon-reload
 systemctl enable rolaunch.service
-systemd-analyze verify rolaunch.service
+systemd-analyze verify --man=no rolaunch.service systemd-networkd.service systemd-udev-trigger.service
 
 apt-get clean
 rm -rf /var/lib/apt/lists/*

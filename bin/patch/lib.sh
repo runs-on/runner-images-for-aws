@@ -241,10 +241,18 @@ build_rolaunch() {
   mkdir -p "$dist_dir"
   rm -f "$rolaunch_bin"
   (cd tools/rolaunch && mise exec go@1.26.1 -- env CGO_ENABLED=0 GOOS=linux GOARCH="$goarch" go build -trimpath -ldflags='-s -w' -o "$rolaunch_bin" .)
-  if ! command -v upx >/dev/null; then
-    echo "upx is required to compress rolaunch for packer upload" >&2
-    exit 1
-  fi
-  upx -f -1 "$rolaunch_bin"
+  # UPX decompression adds ~35 ms to rolaunch startup on every boot; on 30 GiB
+  # full images the ~5 MB savings is not worth the launch latency.
+  case "${IMAGE_ID:-}" in
+    ubuntu26-full-*)
+      ;;
+    *)
+      if ! command -v upx >/dev/null; then
+        echo "upx is required to compress rolaunch for packer upload" >&2
+        exit 1
+      fi
+      upx -f -1 "$rolaunch_bin"
+      ;;
+  esac
   cp "$rolaunch_bin" "$destination"
 }

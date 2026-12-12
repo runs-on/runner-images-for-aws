@@ -42,11 +42,17 @@ type retryBackoff struct {
 
 var agentPrefetchBackoff = retryBackoff{initial: 250 * time.Millisecond, max: 2 * time.Second}
 
+type s3ClientEntry struct {
+	ready  chan struct{}
+	client *s3.Client
+	creds  aws.CredentialsProvider
+	err    error
+}
+
 type awsState struct {
 	mu             sync.Mutex
 	metadataClient *imds.Client
-	s3Clients      map[string]*s3.Client
-	s3Errors       map[string]error
+	s3Entries      map[string]*s3ClientEntry
 }
 
 type bootstrapPrefetchSpec struct {
@@ -69,8 +75,7 @@ type s3ObjectGetter interface {
 
 func newAWSState() *awsState {
 	return &awsState{
-		s3Clients: make(map[string]*s3.Client),
-		s3Errors:  make(map[string]error),
+		s3Entries: make(map[string]*s3ClientEntry),
 	}
 }
 
@@ -150,25 +155,38 @@ func (s *awsState) fetchInstanceIdentity(ctx context.Context, cfg config) (insta
 }
 
 func (s *awsState) enrichOptionalInstanceIdentity(ctx context.Context, cfg config, identity instanceIdentity) (instanceIdentity, error) {
-	if body, found, err := s.fetchMetadataPath(ctx, cfg, "public-ipv4"); err == nil {
-		value := ""
-		if found {
-			value = strings.TrimSpace(string(body))
-		}
-		identity.PublicIPv4 = &value
-	} else {
-		return instanceIdentity{}, err
+	type optField struct {
+		body  []byte
+		found bool
 	}
+	publicIPTask := startAsync(func() (optField, error) {
+		body, found, err := s.fetchMetadataPath(ctx, cfg, "public-ipv4")
+		return optField{body: body, found: found}, err
+	})
+	lifecycleTask := startAsync(func() (optField, error) {
+		body, found, err := s.fetchMetadataPath(ctx, cfg, "instance-life-cycle")
+		return optField{body: body, found: found}, err
+	})
 
-	if body, found, err := s.fetchMetadataPath(ctx, cfg, "instance-life-cycle"); err == nil {
-		value := ""
-		if found {
-			value = strings.TrimSpace(string(body))
-		}
-		identity.InstanceLifecycle = &value
-	} else {
+	publicIPRes, err := publicIPTask.wait()
+	if err != nil {
 		return instanceIdentity{}, err
 	}
+	publicIP := ""
+	if publicIPRes.found {
+		publicIP = strings.TrimSpace(string(publicIPRes.body))
+	}
+	identity.PublicIPv4 = &publicIP
+
+	lifecycleRes, err := lifecycleTask.wait()
+	if err != nil {
+		return instanceIdentity{}, err
+	}
+	lifecycle := ""
+	if lifecycleRes.found {
+		lifecycle = strings.TrimSpace(string(lifecycleRes.body))
+	}
+	identity.InstanceLifecycle = &lifecycle
 
 	return identity, nil
 }
@@ -319,41 +337,60 @@ func (s *awsState) metadataClientFor(cfg config) *imds.Client {
 	return s.metadataClient
 }
 
-func (s *awsState) s3ClientFor(ctx context.Context, cfg config, region string) (*s3.Client, error) {
+func (s *awsState) s3ClientEntryFor(ctx context.Context, cfg config, region string) *s3ClientEntry {
 	s.mu.Lock()
-	if client, ok := s.s3Clients[region]; ok {
+	if entry, ok := s.s3Entries[region]; ok {
 		s.mu.Unlock()
-		return client, nil
+		return entry
 	}
-	if err, ok := s.s3Errors[region]; ok {
-		s.mu.Unlock()
-		return nil, err
-	}
+	entry := &s3ClientEntry{ready: make(chan struct{})}
+	s.s3Entries[region] = entry
 	s.mu.Unlock()
 
-	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, append(metadataLoadOptions(cfg), awsconfig.WithRegion(region))...)
-	if err != nil {
-		err = fmt.Errorf("load AWS config for region %s: %w", region, err)
-		s.mu.Lock()
-		s.s3Errors[region] = err
-		s.mu.Unlock()
-		return nil, err
-	}
-
-	awsCfg.Retryer = func() aws.Retryer {
-		return retry.AddWithMaxAttempts(retry.NewStandard(), 1)
-	}
-
-	resolver := newQuickRetryResolver(dnsQueryTimeout, dnsQuickRetryWindow, upstreamNameservers(resolvedUpstreamConfig))
-	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
-		o.HTTPClient = awshttp.NewBuildableClient().WithDialerOptions(func(d *net.Dialer) {
-			d.Resolver = resolver
+	go func() {
+		defer close(entry.ready)
+		awsCfg, err := awsconfig.LoadDefaultConfig(ctx, append(metadataLoadOptions(cfg), awsconfig.WithRegion(region))...)
+		if err != nil {
+			entry.err = fmt.Errorf("load AWS config for region %s: %w", region, err)
+			return
+		}
+		awsCfg.Retryer = func() aws.Retryer {
+			return retry.AddWithMaxAttempts(retry.NewStandard(), 1)
+		}
+		fullMode := cfg.isFullMode()
+		resolver := newQuickRetryResolverWithDiscovery(dnsQueryTimeout, dnsQuickRetryWindow, func() []string {
+			return upstreamNameserversForMode(fullMode, resolvedUpstreamConfig, defaultNetworkdLinksPath)
 		})
-	})
-	s.mu.Lock()
-	s.s3Clients[region] = client
-	s.mu.Unlock()
-	return client, nil
+		entry.creds = awsCfg.Credentials
+		entry.client = s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+			o.HTTPClient = awshttp.NewBuildableClient().WithDialerOptions(func(d *net.Dialer) {
+				d.Resolver = resolver
+			})
+		})
+	}()
+	return entry
+}
+
+func (s *awsState) s3ClientFor(ctx context.Context, cfg config, region string) (*s3.Client, error) {
+	entry := s.s3ClientEntryFor(ctx, cfg, region)
+	select {
+	case <-entry.ready:
+		return entry.client, entry.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *awsState) warmS3Client(ctx context.Context, cfg config, region string) {
+	entry := s.s3ClientEntryFor(ctx, cfg, region)
+	select {
+	case <-entry.ready:
+	case <-ctx.Done():
+		return
+	}
+	if entry.err == nil && entry.creds != nil {
+		_, _ = entry.creds.Retrieve(ctx)
+	}
 }
 
 func metadataLoadOptions(cfg config) []func(*awsconfig.LoadOptions) error {
@@ -621,7 +658,7 @@ func installBootstrapWrapper(path string, downloadedAgentPath string) error {
 	}
 
 	body := fmt.Sprintf(
-		"#!/bin/bash\nset -euo pipefail\nexec %s\n",
+		"#!/bin/sh\nexec %s\n",
 		strconv.Quote(downloadedAgentPath),
 	)
 	if err := writeExecutableFile(path, []byte(body)); err != nil {

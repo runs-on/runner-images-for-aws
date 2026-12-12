@@ -46,5 +46,17 @@ for variable in initrdfail initrdless_boot_fallback_triggered recordfail prev_en
   grub-editenv /boot/grub/grubenv unset "${variable}" || true
 done
 
+# Remove the one-shot dracut orphan_file strip hook installed by runner-user.sh
+# and verify the root ext4 filesystem no longer carries orphan_file.
+if [ -d /usr/lib/dracut/modules.d/99runs-on-strip-orphan ] || [ -f /etc/dracut.conf.d/99-runs-on-strip-orphan.conf ]; then
+  rm -rf /usr/lib/dracut/modules.d/99runs-on-strip-orphan /etc/dracut.conf.d/99-runs-on-strip-orphan.conf
+  update-initramfs -u -k all
+  root_dev="$(findmnt -n -o SOURCE /)"
+  if dumpe2fs -h "${root_dev}" 2>/dev/null | grep -q 'orphan_file'; then
+    echo "ERROR: ext4 orphan_file was not stripped during build reboot" >&2
+    exit 1
+  fi
+fi
+
 # Journals from the build instance must not ship in the AMI.
 find /var/log/journal -mindepth 1 -delete || true

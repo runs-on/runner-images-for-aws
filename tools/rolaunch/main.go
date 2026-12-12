@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -33,10 +35,11 @@ const (
 	defaultEC2Resolver        = "169.254.169.253"
 	defaultTimingsPath        = defaultWorkDir + "/timings.json"
 	defaultRunnerHome         = "/home/runner"
-	defaultReadinessTimeout   = 3 * time.Minute
-	defaultReadinessInterval  = 50 * time.Millisecond
-	defaultRootResizeTimeout  = 3 * time.Minute
-	runnerPrefetchTimeout     = 30 * time.Second
+	defaultReadinessTimeout    = 3 * time.Minute
+	defaultReadinessInterval   = 10 * time.Millisecond
+	defaultRootResizeTimeout   = 3 * time.Minute
+	runnerPrefetchTimeout      = 30 * time.Second
+	defaultRunnerPrefetchDelay = 300 * time.Millisecond
 )
 
 type launchMode string
@@ -116,6 +119,7 @@ type asyncResult[T any] struct {
 type launcherOps struct {
 	ensureHostKey               func() error
 	prefetchRunner              func(context.Context) (int64, error)
+	runnerPrefetchDelay         time.Duration
 	makeWorkDir                 func(string) error
 	ensureResolverConfig        func(string) error
 	waitForInstanceIdentity     func(context.Context, config) (instanceIdentity, error)
@@ -123,6 +127,8 @@ type launcherOps struct {
 	enrichInstanceIdentity      func(context.Context, config, instanceIdentity) (instanceIdentity, error)
 	fetchUserData               func(context.Context, config) ([]byte, error)
 	fetchTemporaryPublicKey     func(context.Context, config) ([]byte, error)
+	warmTLS                     func()
+	warmS3Client                func(context.Context, config, string)
 	prefetchMatchingBootstrap   func(context.Context, config, string, []byte) (bool, error)
 	prefetchAgentConfigFiles    func(context.Context, config, instanceIdentity, []byte) error
 	markerMatchesInstance       func(string, string) (bool, error)
@@ -139,6 +145,7 @@ func defaultLauncherOps() launcherOps {
 	return launcherOps{
 		ensureHostKey:        ensureHostKey,
 		prefetchRunner:       func(ctx context.Context) (int64, error) { return prefetchRunnerFiles(ctx, defaultRunnerHome) },
+		runnerPrefetchDelay:  defaultRunnerPrefetchDelay,
 		makeWorkDir:          func(path string) error { return os.MkdirAll(path, 0o700) },
 		ensureResolverConfig: ensureResolverConfig,
 		waitForInstanceIdentity: func(ctx context.Context, cfg config) (instanceIdentity, error) {
@@ -153,6 +160,12 @@ func defaultLauncherOps() launcherOps {
 		},
 		fetchTemporaryPublicKey: func(ctx context.Context, cfg config) ([]byte, error) {
 			return awsState.fetchTemporaryPublicKey(ctx, cfg)
+		},
+		warmTLS: func() {
+			_, _ = x509.SystemCertPool()
+		},
+		warmS3Client: func(ctx context.Context, cfg config, region string) {
+			awsState.warmS3Client(ctx, cfg, region)
 		},
 		prefetchMatchingBootstrap: func(ctx context.Context, cfg config, region string, raw []byte) (bool, error) {
 			return awsState.prefetchMatchingBootstrap(ctx, cfg, region, raw)
@@ -228,6 +241,12 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 		persistTimingMilestones(recorder, cfg.timingsPath)
 	}()
 
+	// Pre-parse system CA certificates while waiting for IMDS so the first S3
+	// TLS handshake does not pay cold cert-pool parsing on the critical path.
+	if ops.warmTLS != nil {
+		go ops.warmTLS()
+	}
+
 	rootResizeDone := ops.startRootFilesystemResize(ctx)
 
 	hostKeyTask := startAsyncTask(func() error {
@@ -237,31 +256,6 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 		recorder.add("rolaunch.host-key-ready")
 		return nil
 	})
-	// Prefetch overlaps startup and only delays exit until its own deadline.
-	// File I/O may outlive the context, so bound the wait separately.
-	prefetchCtx, cancelPrefetch := context.WithTimeout(context.WithoutCancel(ctx), runnerPrefetchTimeout)
-	defer cancelPrefetch()
-	prefetchDone := make(chan struct{})
-	go func() {
-		defer close(prefetchDone)
-		started := time.Now()
-		read, err := ops.prefetchRunner(prefetchCtx)
-		finished := time.Now()
-		if err != nil {
-			log.Printf("warning: runner prefetch stopped after %d bytes: %v", read, err)
-			return
-		}
-		if read > 0 {
-			recorder.add("rolaunch.runner-prefetched", finished)
-			log.Printf("prefetched %d MiB of runner files in %s", read>>20, finished.Sub(started).Round(time.Millisecond))
-		}
-	}()
-	defer func() {
-		select {
-		case <-prefetchDone:
-		case <-prefetchCtx.Done():
-		}
-	}()
 	workDirTask := startAsyncTask(func() error {
 		if err := ops.makeWorkDir(cfg.workDir); err != nil {
 			return fmt.Errorf("create workdir: %w", err)
@@ -327,7 +321,13 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 		recorder.add("rolaunch.userdata-skipped")
 		log.Printf("userdata already processed for instance %s, skipping", identity.InstanceID)
 		recorder.add("rolaunch.done")
+		persistTimingMilestones(recorder, cfg.timingsPath)
+		runRunnerPrefetch(ctx, recorder, 0, ops.prefetchRunner)
 		return nil
+	}
+
+	if ops.warmS3Client != nil {
+		go ops.warmS3Client(ctx, cfg, identity.Region)
 	}
 
 	userDataTask := startAsync(func() ([]byte, error) {
@@ -407,6 +407,8 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 		}
 		log.Printf("empty or unavailable userdata, nothing to execute")
 		recorder.add("rolaunch.done")
+		persistTimingMilestones(recorder, cfg.timingsPath)
+		runRunnerPrefetch(ctx, recorder, 0, ops.prefetchRunner)
 		return nil
 	}
 
@@ -436,7 +438,46 @@ func runWithOps(ctx context.Context, cfg config, ops launcherOps) error {
 
 	log.Printf("userdata processed successfully")
 	recorder.add("rolaunch.done")
+	// Persist launch milestones before warming the runner directory so
+	// rolaunch.done reflects true launch completion and the agent immediately
+	// observes it while runner files warm without contending with startup.
+	persistTimingMilestones(recorder, cfg.timingsPath)
+	runRunnerPrefetch(ctx, recorder, ops.runnerPrefetchDelay, ops.prefetchRunner)
 	return nil
+}
+
+// runRunnerPrefetch warms the runner directory in the page cache after user
+// data has kicked off the agent service, so 32-worker snapshot reads do not
+// contend with DHCP, IMDS, S3 agent prefetch, or agent startup. File I/O may
+// outlive the context, so bound the wait separately.
+func runRunnerPrefetch(ctx context.Context, recorder *timingRecorder, delay time.Duration, prefetch func(context.Context) (int64, error)) {
+	if prefetch == nil {
+		return
+	}
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	prefetchCtx, cancelPrefetch := context.WithTimeout(context.WithoutCancel(ctx), runnerPrefetchTimeout)
+	defer cancelPrefetch()
+	prefetchDone := make(chan struct{})
+	go func() {
+		defer close(prefetchDone)
+		started := time.Now()
+		read, err := prefetch(prefetchCtx)
+		finished := time.Now()
+		if err != nil {
+			log.Printf("warning: runner prefetch stopped after %d bytes: %v", read, err)
+			return
+		}
+		if read > 0 {
+			recorder.add("rolaunch.runner-prefetched", finished)
+			log.Printf("prefetched %d MiB of runner files in %s", read>>20, finished.Sub(started).Round(time.Millisecond))
+		}
+	}()
+	select {
+	case <-prefetchDone:
+	case <-prefetchCtx.Done():
+	}
 }
 
 func startAsync[T any](fn func() (T, error)) asyncResult[T] {
@@ -623,11 +664,19 @@ func maybeResizeRootFilesystem(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("read partition start for %s: %w", partName, err)
 	}
 
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs("/", &stat); err != nil {
-		return false, fmt.Errorf("statfs /: %w", err)
+	var fsSize int64
+	if fsType == "ext2" || fsType == "ext3" || fsType == "ext4" {
+		if sbSize, sbErr := ext4FilesystemSize(rootPartition); sbErr == nil && sbSize > 0 {
+			fsSize = sbSize
+		}
 	}
-	fsSize := int64(stat.Blocks) * int64(stat.Bsize)
+	if fsSize <= 0 {
+		var stat syscall.Statfs_t
+		if err := syscall.Statfs("/", &stat); err != nil {
+			return false, fmt.Errorf("statfs /: %w", err)
+		}
+		fsSize = int64(stat.Blocks) * int64(stat.Bsize)
+	}
 
 	growableSectors := growableSectorsAtEnd(diskSectors, partStartSectors, partSectors)
 	needGrowpart := diskSectors > 0 && partSectors > 0 && growableSectors > diskSectors/100
@@ -693,7 +742,45 @@ func maybeResizeRootFilesystem(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+// ext4FilesystemSize reads the total filesystem byte size directly from the
+// ext2/ext3/ext4 superblock at offset 1024. Unlike statfs(2), which subtracts
+// ~3% metadata overhead and falsely triggers resize2fs on every unchanged
+// volume, the superblock reports the true allocated block count.
+func ext4FilesystemSize(devicePath string) (int64, error) {
+	f, err := os.Open(devicePath)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	var sb [512]byte
+	if _, err := f.ReadAt(sb[:], 1024); err != nil {
+		return 0, err
+	}
+	if magic := binary.LittleEndian.Uint16(sb[0x38:0x3a]); magic != 0xEF53 {
+		return 0, fmt.Errorf("unexpected ext superblock magic 0x%x", magic)
+	}
+	logBlockSize := binary.LittleEndian.Uint32(sb[0x18:0x1c])
+	if logBlockSize > 6 {
+		return 0, fmt.Errorf("unsupported ext log block size %d", logBlockSize)
+	}
+	blockSize := uint64(1024) << logBlockSize
+	blocks := uint64(binary.LittleEndian.Uint32(sb[0x04:0x08]))
+	incompat := binary.LittleEndian.Uint32(sb[0x60:0x64])
+	if incompat&0x80 != 0 {
+		blocks |= uint64(binary.LittleEndian.Uint32(sb[0x150:0x154])) << 32
+	}
+	if blocks == 0 {
+		return 0, fmt.Errorf("empty ext superblock block count")
+	}
+	return int64(blocks * blockSize), nil
+}
+
 func rootMountInfo() (string, string, error) {
+	if source, fsType, err := rootMountInfoFromMountInfo("/proc/self/mountinfo", "/sys/dev/block"); err == nil {
+		return source, fsType, nil
+	}
+
 	if out, err := exec.Command("findmnt", "-n", "-o", "SOURCE,FSTYPE", "/").CombinedOutput(); err == nil {
 		fields := strings.Fields(strings.TrimSpace(string(out)))
 		if len(fields) >= 2 {
@@ -714,6 +801,35 @@ func rootMountInfo() (string, string, error) {
 	}
 
 	return "", "", fmt.Errorf("root mount not found in /proc/mounts")
+}
+
+func rootMountInfoFromMountInfo(mountInfoPath, sysDevBlockDir string) (string, string, error) {
+	raw, err := os.ReadFile(mountInfoPath)
+	if err != nil {
+		return "", "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		left, right, ok := strings.Cut(line, " - ")
+		if !ok {
+			continue
+		}
+		leftFields := strings.Fields(left)
+		rightFields := strings.Fields(right)
+		if len(leftFields) < 5 || len(rightFields) < 2 || leftFields[4] != "/" {
+			continue
+		}
+		fsType := rightFields[0]
+		source := rightFields[1]
+		if source == "/dev/root" || !strings.HasPrefix(source, "/dev/") {
+			if target, err := os.Readlink(filepath.Join(sysDevBlockDir, leftFields[2])); err == nil {
+				source = filepath.Join("/dev", filepath.Base(target))
+			}
+		}
+		if strings.HasPrefix(source, "/dev/") && source != "/dev/root" {
+			return source, fsType, nil
+		}
+	}
+	return "", "", fmt.Errorf("root mount not found in %s", mountInfoPath)
 }
 
 func parseBlockDevicePartition(rootPartition string) (string, string, error) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -475,18 +476,21 @@ func TestRunRecordsRunnerPrefetchCompletionTime(t *testing.T) {
 				cfg := testConfig(t.TempDir())
 				cfg.mode = launchModeFull
 				ops := testLauncherOps()
-				prefetchFinished := make(chan time.Time, 1)
+				userDataFinished := false
 				var completedAt time.Time
 				ops.prefetchRunner = func(context.Context) (int64, error) {
-					prefetchFinished <- time.Now()
+					if !userDataFinished {
+						t.Error("runner prefetch started before userdata finished")
+					}
+					completedAt = time.Now()
 					return 1 << 20, nil
 				}
 				ops.fetchUserData = func(context.Context, config) ([]byte, error) {
 					return []byte("#!/bin/sh\ntrue\n"), nil
 				}
 				ops.executeUserData = func(context.Context, config) error {
-					completedAt = <-prefetchFinished
 					time.Sleep(userDataDuration)
+					userDataFinished = true
 					return nil
 				}
 
@@ -494,7 +498,9 @@ func TestRunRecordsRunnerPrefetchCompletionTime(t *testing.T) {
 					t.Fatalf("runWithOps returned error: %v", err)
 				}
 				steps := mustLoadSteps(t, cfg.timingsPath)
-				assertStepsPresent(t, steps, []string{"rolaunch.runner-prefetched"})
+				assertStepsPresent(t, steps, []string{"rolaunch.userdata-finished", "rolaunch.done", "rolaunch.runner-prefetched"})
+				assertStepBefore(t, steps, "rolaunch.userdata-finished", "rolaunch.done")
+				assertStepBefore(t, steps, "rolaunch.done", "rolaunch.runner-prefetched")
 				for _, step := range steps {
 					if step.Name == "rolaunch.runner-prefetched" && !step.Time.Equal(completedAt) {
 						t.Errorf("runner prefetch milestone is %s late", step.Time.Sub(completedAt))
@@ -509,6 +515,29 @@ func TestRunRecordsRunnerPrefetchCompletionTime(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRunPrefetchesRunnerFilesWhenMarkerAlreadyMatches(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig(t.TempDir())
+	ops := testLauncherOps()
+	prefetched := make(chan struct{})
+	ops.markerMatchesInstance = func(string, string) (bool, error) {
+		return true, nil
+	}
+	ops.prefetchRunner = func(context.Context) (int64, error) {
+		close(prefetched)
+		return 1 << 20, nil
+	}
+
+	if err := runWithOps(context.Background(), cfg, ops); err != nil {
+		t.Fatalf("runWithOps returned error: %v", err)
+	}
+	waitForSignal(t, prefetched, "runner prefetch on stop/start boot")
+	steps := mustLoadSteps(t, cfg.timingsPath)
+	assertStepsPresent(t, steps, []string{"rolaunch.userdata-skipped", "rolaunch.done", "rolaunch.runner-prefetched"})
+	assertStepBefore(t, steps, "rolaunch.done", "rolaunch.runner-prefetched")
 }
 
 func TestTimingRecorderSaveWritesNewFile(t *testing.T) {
@@ -1112,6 +1141,57 @@ func TestMarkDoneWritesInstanceID(t *testing.T) {
 	}
 	if got := string(raw); got != "i-abc123\n" {
 		t.Fatalf("unexpected marker contents %q", got)
+	}
+}
+
+func TestExt4FilesystemSizeReadsSuperblock(t *testing.T) {
+	t.Parallel()
+
+	img := filepath.Join(t.TempDir(), "root.img")
+	buf := make([]byte, 2048)
+	sb := buf[1024:]
+	// 7601915 blocks * 4096 bytes (s_log_block_size=2) = 31137443840 bytes
+	const blocks uint32 = 7601915
+	binary.LittleEndian.PutUint32(sb[0x04:0x08], blocks)
+	binary.LittleEndian.PutUint32(sb[0x18:0x1c], 2) // 4096-byte blocks
+	binary.LittleEndian.PutUint16(sb[0x38:0x3a], 0xEF53)
+	if err := os.WriteFile(img, buf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ext4FilesystemSize(img)
+	if err != nil {
+		t.Fatalf("ext4FilesystemSize returned error: %v", err)
+	}
+	const want int64 = int64(blocks) * 4096
+	if got != want {
+		t.Fatalf("ext4FilesystemSize = %d, want %d", got, want)
+	}
+}
+
+func TestRootMountInfoFromMountInfoResolvesDevRoot(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mountInfo := filepath.Join(dir, "mountinfo")
+	sysDevBlock := filepath.Join(dir, "sys-dev-block")
+	if err := os.MkdirAll(sysDevBlock, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../devices/pci0000:00/nvme0n1/nvme0n1p1", filepath.Join(sysDevBlock, "259:1")); err != nil {
+		t.Fatal(err)
+	}
+	content := "29 1 259:1 / / rw,relatime shared:1 - ext4 /dev/root rw,discard\n"
+	if err := os.WriteFile(mountInfo, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	source, fsType, err := rootMountInfoFromMountInfo(mountInfo, sysDevBlock)
+	if err != nil {
+		t.Fatalf("rootMountInfoFromMountInfo returned error: %v", err)
+	}
+	if source != "/dev/nvme0n1p1" || fsType != "ext4" {
+		t.Fatalf("got (%q, %q), want (/dev/nvme0n1p1, ext4)", source, fsType)
 	}
 }
 
