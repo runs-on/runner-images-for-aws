@@ -84,6 +84,11 @@ variable "install_scripts" {
   default = []
 }
 
+variable "runner_version_override" {
+  type    = string
+  default = "${env("RUNNER_VERSION_OVERRIDE")}"
+}
+
 // make sure the subnet auto-assigns public IPs
 variable "subnet_id" {
   type    = string
@@ -301,7 +306,7 @@ build {
   }
 
   provisioner "shell" {
-    environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "INSTALLER_SCRIPT_FOLDER=${var.installer_script_folder}", "DEBIAN_FRONTEND=noninteractive"]
+    environment_vars = ["HELPER_SCRIPTS=${var.helper_script_folder}", "INSTALLER_SCRIPT_FOLDER=${var.installer_script_folder}", "DEBIAN_FRONTEND=noninteractive", "RUNNER_VERSION_OVERRIDE=${var.runner_version_override}"]
     execute_command  = "sudo sh -c '{{ .Vars }} {{ .Path }}'"
     scripts          = [for s in var.install_scripts : "${path.root}/../scripts/build/${s}"]
   }

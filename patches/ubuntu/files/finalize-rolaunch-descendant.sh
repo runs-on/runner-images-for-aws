@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+#
+# Runs only on Ubuntu 26 descendant builds (GPU, StepSecurity) after extra
+# package provisioning. Re-enforces only the units distro packages tend to
+# re-enable (netavark-dhcp-proxy, udisks2, systemd-binfmt) and clears build
+# instance rolaunch state; base unit policy lives in configure-full-rolaunch.sh.
 
 set -euo pipefail
 

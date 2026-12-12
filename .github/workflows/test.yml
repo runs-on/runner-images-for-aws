@@ -227,6 +227,23 @@ jobs:
               sudo resolvectl domain "$interface" | grep -Eq '[[:alnum:]]'
               sudo networkctl status --all
               sudo resolvectl status
+              failed_units="$(sudo systemctl --failed --no-legend)"
+              if [[ -n "$failed_units" ]]; then
+                printf 'Failed units:\n%s\n' "$failed_units" >&2
+                exit 1
+              fi
+              test "$(sudo systemctl is-enabled systemd-coredump.socket)" != masked
+              root_dev="$(findmnt -n -o SOURCE /)"
+              fs_features="$(sudo dumpe2fs -h "$root_dev")"
+              if grep -q 'orphan_file' <<< "$fs_features"; then
+                echo "ext4 orphan_file is still enabled on ${root_dev}" >&2
+                exit 1
+              fi
+              sudo jq -e '
+                (map(.Name) | index("rolaunch.done")) as $done |
+                (map(.Name) | index("rolaunch.runner-prefetched")) as $pre |
+                ($done != null) and ($pre == null or $done < $pre)
+              ' /var/lib/rolaunch/timings.json >/dev/null
               direct_uefi_state=/var/lib/runs-on-direct-uefi
               if [[ -d "$direct_uefi_state" ]]; then
                 efi_output="$(sudo efibootmgr -v)"

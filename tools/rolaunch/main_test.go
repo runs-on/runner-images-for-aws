@@ -992,8 +992,6 @@ func TestRunMinimalModeWaitsForRootResizeAfterUserDataAndPersistsMilestone(t *te
 }
 
 func TestRunIgnoresInvalidExistingTimingsFile(t *testing.T) {
-	t.Parallel()
-
 	cfg := testConfig(t.TempDir())
 	if err := os.WriteFile(cfg.timingsPath, []byte("{"), 0o644); err != nil {
 		t.Fatalf("write invalid timings file: %v", err)
