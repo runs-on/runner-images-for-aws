@@ -1,0 +1,35 @@
+#!/usr/bin/env ruby
+
+require 'aws-sdk-ec2'
+require_relative '../../lib/ami_network'
+
+module PackerCleanup
+  OWNER = 'runner-images-for-aws-ci'
+  MIN_AGE = 24 * 60 * 60
+
+  def self.run(ec2:, apply: false, now: Time.now)
+    subnets = ec2.describe_subnets(filters: [AmiNetwork::NETWORK_TAG]).flat_map(&:subnets)
+    raise 'Expected one managed AMI VPC' unless subnets.map(&:vpc_id).uniq.size == 1
+
+    subnet_ids = subnets.map(&:subnet_id)
+    filters = [{name: 'tag:packer_owner', values: [OWNER]}]
+    builders = ec2.describe_instances(filters: filters).flat_map { |page| page.reservations.flat_map(&:instances) }
+    builders.each do |instance|
+      next unless subnet_ids.include?(instance.subnet_id)
+      next unless %w[running stopped].include?(instance.state.name)
+      next unless instance.launch_time && instance.launch_time <= now - MIN_AGE
+
+      tags = instance.tags.to_h { |tag| [tag.key, tag.value] }
+      next unless tags['packer_owner'] == OWNER && tags['creator'] == 'RunsOn' && tags['contact'] == 'ops@runs-on.com'
+
+      id = instance.instance_id
+      puts "#{apply ? 'Terminating' : 'Would terminate'} #{id} launched #{instance.launch_time}"
+      ec2.terminate_instances(instance_ids: [id]) if apply
+    end
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  abort 'Usage: cleanup-packers [--apply]' unless ARGV.empty? || ARGV == ['--apply']
+  PackerCleanup.run(ec2: Aws::EC2::Client.new(region: 'us-east-1'), apply: ARGV == ['--apply'])
+end

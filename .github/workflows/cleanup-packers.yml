@@ -1,0 +1,51 @@
+name: Clean up abandoned Packer builders
+
+concurrency:
+  group: cleanup-packers
+
+on:
+  workflow_dispatch: # Preview only
+  schedule:
+    - cron: '27 3 * * *'
+
+jobs:
+  cleanup:
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: ruby/setup-ruby@26e5b7d197ebf60545ee9667bcbace0be11ccaec # v1.334.0
+        with:
+          bundler-cache: true
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          inline-session-policy: >-
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": ["ec2:DescribeInstances", "ec2:DescribeSubnets"],
+                  "Resource": "*"
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:TerminateInstances",
+                  "Resource": "arn:aws:ec2:us-east-1:*:instance/*",
+                  "Condition": {
+                    "StringEquals": {
+                      "ec2:ResourceTag/packer_owner": "runner-images-for-aws-ci",
+                      "ec2:ResourceTag/creator": "RunsOn",
+                      "ec2:ResourceTag/contact": "ops@runs-on.com"
+                    }
+                  }
+                }
+              ]
+            }
+      - run: bundle exec bin/utils/cleanup-packers ${{ github.event_name == 'schedule' && '--apply' || '' }}
