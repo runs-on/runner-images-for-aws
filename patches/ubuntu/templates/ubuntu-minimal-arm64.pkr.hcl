@@ -10,6 +10,11 @@ packer {
   }
 }
 
+variable "packer_owner" {
+  type    = string
+  default = "local"
+}
+
 variable "ami_name" {
   type    = string
   default = "${env("AMI_NAME")}"
@@ -174,6 +179,7 @@ EOF
     creator  = "RunsOn"
     contact  = "ops@runs-on.com"
     ami_name = var.ami_name
+    packer_owner = var.packer_owner
   }
 
   tags = {

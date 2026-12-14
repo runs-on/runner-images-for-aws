@@ -112,6 +112,17 @@ Packer uses temporary security groups in the build VPC for SSH or WinRM from the
 
 Verify a build and an SSM test launch on the new network, and verify Windows WinRM with a Windows build, before removing the old subnets. Keep the GitHub `SUBNET_ID` secret until the workflow has switched over and any builds using the old workflow have finished. The updated workflow uses stack discovery, so the secret can then be removed.
 
+## Abandoned Packer builders
+
+The [daily cleanup](.github/workflows/cleanup-packers.yml) runs at 03:27 UTC in `us-east-1`. A manual dispatch only previews candidates.
+It terminates running or stopped CI builders at least 24 hours old in the managed build subnets.
+The build step times out after five hours. A cancelled job can leave its builder behind.
+
+Only the build workflow sets `packer_owner=runner-images-for-aws-ci` on Packer instances.
+Local builds default to `local`. Older instances without this tag require manual review.
+Remove the `packer_owner` tag before keeping a CI builder for investigation.
+Termination deletes volumes marked for deletion on termination. The cleanup leaves AMIs and security groups alone.
+
 ## Build provenance
 
 `releases/` is generated build input and is not committed. `upstream.lock.yml`

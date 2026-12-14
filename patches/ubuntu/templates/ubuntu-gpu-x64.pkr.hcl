@@ -12,6 +12,11 @@ variable "helper_script_folder" {
   default = "/imagegeneration/helpers"
 }
 
+variable "packer_owner" {
+  type    = string
+  default = "local"
+}
+
 variable "ami_name" {
   type = string
 }
@@ -132,6 +137,7 @@ source "amazon-ebs" "build_ebs" {
     creator  = "RunsOn"
     contact  = "ops@runs-on.com"
     ami_name = "${var.ami_name}"
+    packer_owner = var.packer_owner
   }
 
   tags = {

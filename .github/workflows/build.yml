@@ -68,6 +68,7 @@ jobs:
         id: build
         timeout-minutes: 300
         env:
+          PKR_VAR_packer_owner: runner-images-for-aws-ci
           PACKER_AMAZON_PLUGIN_BINARY: ${{ steps.patched_amazon_plugin.outputs.plugin_binary }}
           PROVENANCE_URI: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       - name: Upload build provenance

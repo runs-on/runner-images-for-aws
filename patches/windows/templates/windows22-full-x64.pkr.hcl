@@ -53,6 +53,11 @@ variable "install_user" {
   default = "installer"
 }
 
+variable "packer_owner" {
+  type    = string
+  default = "local"
+}
+
 variable "ami_name" {
   type    = string
   default = "${env("AMI_NAME")}"
@@ -202,6 +207,7 @@ EOF
   run_tags = {
     creator     = "RunsOn"
     contact     = "ops@runs-on.com"
+    packer_owner = var.packer_owner
   }
 
   tags = {
