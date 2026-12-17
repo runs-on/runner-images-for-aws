@@ -4,6 +4,8 @@ GitHub Actions Runner images for AWS, to be used with [RunsOn](https://runs-on.c
 
 Official images are replicated and published every 15 days.
 
+To preinstall your own software on an Ubuntu runner, [build a custom AMI with Packer](examples/custom-ami/).
+
 ## Supported images
 
 ### Linux
