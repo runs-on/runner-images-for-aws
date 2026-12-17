@@ -1,0 +1,13 @@
+locals {
+  region        = "us-east-1"
+  stack_name    = "runs-on"
+  subnet_id     = "subnet-0123456789abcdef0"
+  base_image    = "ubuntu24-full-x64"
+  instance_type = "t3.medium"
+  source_ami    = data.amazon-parameterstore.base.value
+}
+
+data "amazon-parameterstore" "base" {
+  region = local.region
+  name   = "/${local.stack_name}/images/${local.base_image}"
+}
