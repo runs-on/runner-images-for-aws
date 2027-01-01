@@ -104,7 +104,7 @@ cloud_config_modules:
   - apt_configure
   - scripts_user
 
-# The modules that run in the 'final' stage. Keep at least one so that `cloud-init status` does not return error
+# The modules that run in the 'final' stage. Keep at least one so that $(cloud-init status) does not return error
 cloud_final_modules:
   - final_message
 EOF
